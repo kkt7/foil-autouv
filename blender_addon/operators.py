@@ -13,8 +13,11 @@ from .properties import (
     PACKING_MODE_ITEMS,
     RESOLUTION_ITEMS,
     SEAM_BIAS_ITEMS,
+    SPLIT_DIRECTION_ITEMS,
     UDIM_MODE_ITEMS,
     apply_preset_values,
+    delete_user_preset,
+    save_user_preset,
     sync_operator_from_settings,
 )
 
@@ -71,6 +74,7 @@ def _extract_bmesh_tris(
     selected_only: bool,
     world_matrix=None,
     jitter_vec=None,
+    return_vert_map: bool = False,
 ):
     bm.verts.ensure_lookup_table()
     bm.edges.ensure_lookup_table()
@@ -117,13 +121,14 @@ def _extract_bmesh_tris(
             if seam_pairs:
                 forced_seams = np.array(seam_pairs, dtype=np.uint32)
 
-        return (
+        res = (
             tris,
             np.array(positions_list, dtype=np.float32),
             np.array(faces_list, dtype=np.uint32),
             np.array(face_groups_list, dtype=np.uint32),
             forced_seams,
         )
+        return (*res, vert_map) if return_vert_map else res
 
     if world_matrix is None and jitter_vec is None:
         positions = np.array([v.co for v in bm.verts], dtype=np.float32)
@@ -153,7 +158,8 @@ def _extract_bmesh_tris(
         if seam_pairs:
             forced_seams = np.array(seam_pairs, dtype=np.uint32)
 
-    return tris, positions, faces, face_groups, forced_seams
+    res = (tris, positions, faces, face_groups, forced_seams)
+    return (*res, None) if return_vert_map else res
 
 
 def _write_uvs(tris: list[tuple], uvs: np.ndarray, uv_layer: bmesh.types.BMLayerItem, tile_offset=(0.0, 0.0)) -> None:
@@ -175,6 +181,10 @@ def advanced_solver_kwargs(settings) -> dict:
             "slim_iters": 24,
             "coaxial_tube_merge": True,
             "max_merge_stretch": 3.8,
+            "split_balance": 0.85,
+            "split_ratio": 0.50,
+            "split_direction": "AUTO_LONGEST",
+            "enable_hard_surface_segmentation": True,
         }
     return {
         "hard_crease_deg": float(getattr(settings, "hard_crease_deg", 45.0)),
@@ -184,7 +194,36 @@ def advanced_solver_kwargs(settings) -> dict:
         "slim_iters": int(getattr(settings, "slim_iters", 24)),
         "coaxial_tube_merge": bool(getattr(settings, "coaxial_tube_merge", True)),
         "max_merge_stretch": float(getattr(settings, "max_merge_stretch", 3.8)),
+        "split_balance": float(getattr(settings, "split_balance", 0.85)),
+        "split_ratio": float(getattr(settings, "split_ratio", 0.50)),
+        "split_direction": str(getattr(settings, "split_direction", "AUTO_LONGEST")),
+        "enable_hard_surface_segmentation": bool(
+            getattr(settings, "enable_hard_surface_segmentation", True)
+        ),
     }
+
+
+def _merge_forced_seams(a: np.ndarray | None, b: np.ndarray | None) -> np.ndarray | None:
+    if a is None or len(a) == 0:
+        return b
+    if b is None or len(b) == 0:
+        return a
+    return np.vstack([a, b])
+
+
+def _extract_guidance_for_bm(
+    obj: bpy.types.Object,
+    bm: bmesh.types.BMesh,
+    forced_seams: np.ndarray | None,
+    vert_map: dict[int, int] | None = None,
+):
+    from . import overlays, seam_paint
+
+    wp, wv = seam_paint.extract_edge_seam_weights_from_bm(bm, vert_map=vert_map)
+    if overlays.is_obj_hs_parts_active(obj):
+        part_seams = overlays.extract_hs_part_boundary_seams(bm, vert_map=vert_map)
+        forced_seams = _merge_forced_seams(forced_seams, part_seams)
+    return forced_seams, wp, wv
 
 
 def _record_stats(context: bpy.types.Context, islands: int, cov_avg: float, udims: int, elapsed_ms: float, pct_over: float, max_s: float) -> None:
@@ -353,7 +392,7 @@ class AUTOUV_OT_unwrap(bpy.types.Operator):
     respect_seams: bpy.props.BoolProperty(
         name="Respect Existing Seams",
         description="Force Foil to cut along edges already marked as seams",
-        default=True,
+        default=False,
     )
     mark_output_seams: bpy.props.BoolProperty(
         name="Mark Output Seams",
@@ -481,6 +520,11 @@ class AUTOUV_OT_unwrap(bpy.types.Operator):
         min=1.5,
         max=12.0,
     )
+    enable_hard_surface_segmentation: bpy.props.BoolProperty(
+        name="Enable Hard-Surface Segmentation",
+        description="Split along sharp creases, normal cones, and beveled caps during Hard-Surface unwrapping",
+        default=True,
+    )
     packing_mode: bpy.props.EnumProperty(
         name="Packing Mode",
         description="Pack into a single tile or multiple UDIM tiles",
@@ -505,7 +549,17 @@ class AUTOUV_OT_unwrap(bpy.types.Operator):
     def poll(cls, context: bpy.types.Context) -> bool:
         return len(_target_mesh_objects(context)) > 0
 
-    def _call_foil(self, positions, faces, forced_seams, face_groups, udim_tiles: int):
+    def _call_foil(
+        self,
+        positions,
+        faces,
+        forced_seams,
+        face_groups,
+        udim_tiles: int,
+        edge_weight_pairs=None,
+        edge_weight_values=None,
+        settings=None,
+    ):
         return foil_bridge.unwrap_with_stats(
             positions=positions,
             faces=faces,
@@ -534,6 +588,12 @@ class AUTOUV_OT_unwrap(bpy.types.Operator):
             slim_iters=int(self.slim_iters),
             coaxial_tube_merge=bool(self.coaxial_tube_merge),
             max_merge_stretch=float(self.max_merge_stretch),
+            split_balance=float(getattr(settings, "split_balance", 0.85)) if settings is not None else 0.85,
+            split_ratio=float(getattr(settings, "split_ratio", 0.50)) if settings is not None else 0.50,
+            split_direction=str(getattr(settings, "split_direction", "AUTO_LONGEST")) if settings is not None else "AUTO_LONGEST",
+            enable_hard_surface_segmentation=bool(self.enable_hard_surface_segmentation),
+            edge_weight_pairs=edge_weight_pairs,
+            edge_weight_values=edge_weight_values,
         )
 
     def execute(self, context: bpy.types.Context) -> set[str]:
@@ -542,6 +602,7 @@ class AUTOUV_OT_unwrap(bpy.types.Operator):
             self.report({"WARNING"}, "No mesh object selected to unwrap")
             return {"CANCELLED"}
 
+        settings = getattr(context.scene, "autouv_settings", None)
         active = context.active_object
         is_edit = active is not None and active.type == "MESH" and active.mode == "EDIT"
         use_udim = self.packing_mode == "UDIM" or self.udim_tiles > 1 or self.udim_mode != "FILL_TILES"
@@ -587,11 +648,18 @@ class AUTOUV_OT_unwrap(bpy.types.Operator):
                         loop_tris,
                         respect_seams=bool(self.respect_seams),
                         selected_only=(bool(self.selected_only) if is_edit else False),
+                        return_vert_map=True,
                     )
                     if extracted is None:
                         continue
-                    tris, pos, faces, groups, forced_seams = extracted
-                    uvs, stats = self._call_foil(pos, faces, forced_seams, groups, udim_tiles=1)
+                    tris, pos, faces, groups, forced_seams, vert_map = extracted
+                    forced_seams, wp, wv = _extract_guidance_for_bm(
+                        obj, bm, forced_seams, vert_map=vert_map
+                    )
+                    uvs, stats = self._call_foil(
+                        pos, faces, forced_seams, groups, udim_tiles=1,
+                        edge_weight_pairs=wp, edge_weight_values=wv, settings=settings,
+                    )
                     tile_off = (obj_idx % 10, obj_idx // 10)
                     _write_uvs(tris, uvs, uv_layer, tile_offset=tile_off)
                     if self.mark_output_seams:
@@ -625,7 +693,7 @@ class AUTOUV_OT_unwrap(bpy.types.Operator):
                     return {"CANCELLED"}
 
                 udims_used = max(1, len(mat_tile_map))
-                for _obj, bm, uv_layer, mat_tris, tile_id in mat_groups:
+                for obj, bm, uv_layer, mat_tris, tile_id in mat_groups:
                     vert_map: dict[int, int] = {}
                     pos_list = []
                     faces_list = []
@@ -657,12 +725,16 @@ class AUTOUV_OT_unwrap(bpy.types.Operator):
                         if seams:
                             forced = np.array(seams, dtype=np.uint32)
 
+                    forced, wp, wv = _extract_guidance_for_bm(obj, bm, forced, vert_map=vert_map)
                     uvs, stats = self._call_foil(
                         np.array(pos_list, dtype=np.float32),
                         np.array(faces_list, dtype=np.uint32),
                         forced,
                         np.array(groups_list, dtype=np.uint32),
                         udim_tiles=1,
+                        edge_weight_pairs=wp,
+                        edge_weight_values=wv,
+                        settings=settings,
                     )
                     tile_off = (tile_id % 10, tile_id // 10)
                     _write_uvs(mat_tris, uvs, uv_layer, tile_offset=tile_off)
@@ -677,19 +749,26 @@ class AUTOUV_OT_unwrap(bpy.types.Operator):
                         _mark_uv_seams(bm, uv_layer, selected_only=(bool(self.selected_only) if is_edit else False))
 
             elif len(bms) == 1:
-                _obj, bm, uv_layer, loop_tris = bms[0]
+                obj, bm, uv_layer, loop_tris = bms[0]
                 sel_flag = bool(self.selected_only) if is_edit else False
                 extracted = _extract_bmesh_tris(
                     bm,
                     loop_tris,
                     respect_seams=bool(self.respect_seams),
                     selected_only=sel_flag,
+                    return_vert_map=True,
                 )
                 if extracted is None:
                     self.report({"WARNING"}, "No selected faces to unwrap")
                     return {"CANCELLED"}
-                tris, pos, faces, groups, forced_seams = extracted
-                uvs, stats = self._call_foil(pos, faces, forced_seams, groups, udim_tiles=req_tiles)
+                tris, pos, faces, groups, forced_seams, vert_map = extracted
+                forced_seams, wp, wv = _extract_guidance_for_bm(
+                    obj, bm, forced_seams, vert_map=vert_map
+                )
+                uvs, stats = self._call_foil(
+                    pos, faces, forced_seams, groups, udim_tiles=req_tiles,
+                    edge_weight_pairs=wp, edge_weight_values=wv, settings=settings,
+                )
                 _write_uvs(tris, uvs, uv_layer)
                 if self.mark_output_seams:
                     _mark_uv_seams(bm, uv_layer, selected_only=sel_flag)
@@ -705,6 +784,8 @@ class AUTOUV_OT_unwrap(bpy.types.Operator):
                 all_faces = []
                 all_groups = []
                 all_seams = []
+                all_wp = []
+                all_wv = []
                 slices = []
                 v_offset = 0
                 tri_offset = 0
@@ -720,15 +801,20 @@ class AUTOUV_OT_unwrap(bpy.types.Operator):
                         selected_only=False,
                         world_matrix=scale_only,
                         jitter_vec=jitter,
+                        return_vert_map=True,
                     )
                     if extracted is None:
                         continue
-                    tris, pos, faces, groups, forced = extracted
+                    tris, pos, faces, groups, forced, vert_map = extracted
+                    forced, wp, wv = _extract_guidance_for_bm(obj, bm, forced, vert_map=vert_map)
                     all_pos.append(pos)
                     all_faces.append(faces + v_offset)
                     all_groups.append(groups + g_offset)
                     if forced is not None and len(forced) > 0:
                         all_seams.append(forced + v_offset)
+                    if wp is not None and wv is not None and len(wp) > 0:
+                        all_wp.append(wp + v_offset)
+                        all_wv.append(wv)
                     n_tris = len(tris)
                     slices.append((bm, uv_layer, tris, tri_offset, tri_offset + n_tris))
                     v_offset += len(pos)
@@ -743,9 +829,18 @@ class AUTOUV_OT_unwrap(bpy.types.Operator):
                 merged_faces = np.vstack(all_faces)
                 merged_groups = np.concatenate(all_groups)
                 merged_seams = np.vstack(all_seams) if all_seams else None
+                merged_wp = np.vstack(all_wp) if all_wp else None
+                merged_wv = np.concatenate(all_wv) if all_wv else None
 
                 uvs, stats = self._call_foil(
-                    merged_pos, merged_faces, merged_seams, merged_groups, udim_tiles=req_tiles
+                    merged_pos,
+                    merged_faces,
+                    merged_seams,
+                    merged_groups,
+                    udim_tiles=req_tiles,
+                    edge_weight_pairs=merged_wp,
+                    edge_weight_values=merged_wv,
+                    settings=settings,
                 )
                 for bm, uv_layer, tris, s0, s1 in slices:
                     _write_uvs(tris, uvs[s0:s1], uv_layer)
@@ -831,8 +926,6 @@ class AUTOUV_OT_unwrap_smart(bpy.types.Operator):
         settings = getattr(context.scene, "autouv_settings", None)
         if settings is not None:
             apply_preset_values(settings, "HARD_SURFACE")
-            settings.organic_mode = False
-            settings.use_quad_loops = True
             class _Dummy:
                 pass
             dummy = _Dummy()
@@ -862,9 +955,7 @@ class AUTOUV_OT_unwrap_classic(bpy.types.Operator):
     def execute(self, context: bpy.types.Context) -> set[str]:
         settings = getattr(context.scene, "autouv_settings", None)
         if settings is not None:
-            settings.engine_mode = "CLASSIC"
-            settings.organic_mode = False
-            settings.use_quad_loops = False
+            apply_preset_values(settings, "CLASSIC")
             class _Dummy:
                 pass
             dummy = _Dummy()
@@ -906,6 +997,7 @@ class AUTOUV_OT_preview_seams(bpy.types.Operator):
         bevel_cap = float(settings.bevel_cap_deg) if settings is not None else 60.0
         vis_weight = float(settings.visibility_weight) if settings is not None else 1.0
         turn_pen = float(settings.quad_loop_turn_penalty) if settings is not None else 4.5
+        enable_hs = bool(settings.enable_hard_surface_segmentation) if settings is not None else True
 
         active = context.active_object
         is_edit = active is not None and active.type == "MESH" and active.mode == "EDIT"
@@ -921,6 +1013,7 @@ class AUTOUV_OT_preview_seams(bpy.types.Operator):
                 if extracted is None:
                     continue
                 _tris, pos, faces, groups, forced_seams = extracted
+                forced_seams, wp, wv = _extract_guidance_for_bm(obj, bm, forced_seams, vert_map=None)
                 seam_pairs = foil_bridge.preview_seams(
                     positions=pos,
                     faces=faces,
@@ -934,6 +1027,9 @@ class AUTOUV_OT_preview_seams(bpy.types.Operator):
                     bevel_cap_deg=bevel_cap,
                     visibility_weight=vis_weight,
                     quad_loop_turn_penalty=turn_pen,
+                    enable_hard_surface_segmentation=enable_hs,
+                    edge_weight_pairs=wp,
+                    edge_weight_values=wv,
                 )
                 pair_set = {
                     (int(min(a, b)), int(max(a, b))) for a, b in seam_pairs.tolist()
@@ -1084,10 +1180,11 @@ class AUTOUV_OT_split_selected(bpy.types.Operator):
             e.seam = True
 
         loop_tris = bm.calc_loop_triangles()
-        extracted = _extract_bmesh_tris(bm, loop_tris, respect_seams=True, selected_only=True)
+        extracted = _extract_bmesh_tris(bm, loop_tris, respect_seams=True, selected_only=True, return_vert_map=True)
         if extracted is None:
             return {"CANCELLED"}
-        tris, pos, faces, groups, forced_seams = extracted
+        tris, pos, faces, groups, forced_seams, vert_map = extracted
+        forced_seams, wp, wv = _extract_guidance_for_bm(obj, bm, forced_seams, vert_map=vert_map)
 
         uvs, _ = foil_bridge.unwrap_with_stats(
             positions=pos,
@@ -1108,6 +1205,8 @@ class AUTOUV_OT_split_selected(bpy.types.Operator):
             orient_uvs=bool(settings.orient_uvs) if settings else False,
             stack_repeats=False,
             use_quad_loops=bool(settings.use_quad_loops) if settings else True,
+            edge_weight_pairs=wp,
+            edge_weight_values=wv,
             **advanced_solver_kwargs(settings),
         )
 
@@ -1587,6 +1686,147 @@ class AUTOUV_OT_clear_seams(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class AUTOUV_OT_save_preset(bpy.types.Operator):
+    bl_idname = "uv.autouv_save_preset"
+    bl_label = "Save Preset"
+    bl_description = "Save current AutoUV settings as a reusable user preset"
+
+    preset_name: bpy.props.StringProperty(
+        name="Preset Name",
+        description="Name for the saved user preset",
+        default="My Preset",
+    )
+
+    def invoke(self, context: bpy.types.Context, _event: bpy.types.Event) -> set[str]:
+        return context.window_manager.invoke_props_dialog(self)
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = getattr(context.scene, "autouv_settings", None)
+        if settings is None:
+            return {"CANCELLED"}
+        try:
+            pid = save_user_preset(settings, self.preset_name)
+        except Exception as exc:
+            self.report({"ERROR"}, f"Could not save preset: {exc}")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"Saved preset '{pid[5:]}'")
+        return {"FINISHED"}
+
+
+class AUTOUV_OT_delete_preset(bpy.types.Operator):
+    bl_idname = "uv.autouv_delete_preset"
+    bl_label = "Delete Preset"
+    bl_description = "Delete the currently selected user-saved preset"
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        settings = getattr(context.scene, "autouv_settings", None)
+        return settings is not None and str(settings.preset).startswith("USER:")
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        settings = getattr(context.scene, "autouv_settings", None)
+        if settings is None:
+            return {"CANCELLED"}
+        cur_name = str(settings.preset)[5:]
+        if delete_user_preset(settings):
+            self.report({"INFO"}, f"Deleted preset '{cur_name}'")
+            return {"FINISHED"}
+        return {"CANCELLED"}
+
+
+class AUTOUV_OT_segment_hard_surface(bpy.types.Operator):
+    bl_idname = "uv.autouv_segment_hard_surface"
+    bl_label = "Segment Hard-Surface Parts"
+    bl_description = "Preview hard-surface part segmentation (creases, bevel caps, planar/cylindrical patches) on the 3D mesh"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return len(_target_mesh_objects(context)) > 0
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        from . import overlays, seam_paint
+
+        targets = _target_mesh_objects(context)
+        if not targets:
+            return {"CANCELLED"}
+
+        settings = getattr(context.scene, "autouv_settings", None)
+        active = context.active_object
+        is_edit = active is not None and active.type == "MESH" and active.mode == "EDIT"
+
+        total_parts = 0
+        for obj in targets:
+            bm = bmesh.from_edit_mesh(obj.data) if is_edit else bmesh.new()
+            try:
+                if not is_edit:
+                    bm.from_mesh(obj.data)
+                loop_tris = bm.calc_loop_triangles()
+                use_respect = (
+                    False
+                    if overlays.is_obj_hs_parts_active(obj)
+                    else (bool(getattr(settings, "respect_seams", False)) if settings else False)
+                )
+                extracted = _extract_bmesh_tris(
+                    bm,
+                    loop_tris,
+                    respect_seams=use_respect,
+                    selected_only=False,
+                )
+                if extracted is None:
+                    continue
+                _tris, pos, faces, groups, forced_seams = extracted
+                wp, wv = seam_paint.extract_edge_seam_weights_from_bm(bm, vert_map=None)
+                tri_parts, part_count = foil_bridge.segment_hard_surface_parts(
+                    positions=pos,
+                    faces=faces,
+                    forced_seams=forced_seams,
+                    face_groups=groups,
+                    fast=bool(getattr(settings, "fast_mode", False)) if settings else False,
+                    symmetry_x=bool(getattr(settings, "symmetry_x", False)) if settings else False,
+                    use_quad_loops=bool(getattr(settings, "use_quad_loops", True)) if settings else True,
+                    hard_crease_deg=float(getattr(settings, "hard_crease_deg", 45.0)) if settings else 45.0,
+                    bevel_cap_deg=float(getattr(settings, "bevel_cap_deg", 60.0)) if settings else 60.0,
+                    visibility_weight=float(getattr(settings, "visibility_weight", 1.0)) if settings else 1.0,
+                    quad_loop_turn_penalty=float(getattr(settings, "quad_loop_turn_penalty", 4.5)) if settings else 4.5,
+                    edge_weight_pairs=wp,
+                    edge_weight_values=wv,
+                )
+                n_polys = len(bm.faces)
+                face_parts = np.zeros(n_polys, dtype=np.int32)
+                for gid, pid in zip(groups.tolist(), tri_parts.tolist()):
+                    if 0 <= gid < n_polys:
+                        face_parts[gid] = int(pid)
+                if is_edit:
+                    bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+            finally:
+                if not is_edit:
+                    bm.free()
+
+            overlays.apply_hs_parts_overlay(context, obj, face_parts, part_count)
+            total_parts += part_count
+
+        self.report({"INFO"}, f"Segmented {total_parts} hard-surface part(s)")
+        return {"FINISHED"}
+
+
+class AUTOUV_OT_clear_hs_parts(bpy.types.Operator):
+    bl_idname = "uv.autouv_clear_hs_parts"
+    bl_label = "Clear Hard-Surface Parts"
+    bl_description = "Clear the hard-surface part segmentation overlay and restore viewport shading"
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        from . import overlays
+        return overlays.is_hs_parts_active(context)
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        from . import overlays
+        overlays.clear_hs_parts_overlay(context, _target_mesh_objects(context))
+        self.report({"INFO"}, "Cleared hard-surface part preview")
+        return {"FINISHED"}
+
+
 _CLASSES = (
     AUTOUV_OT_unwrap,
     AUTOUV_OT_unwrap_classic,
@@ -1601,6 +1841,10 @@ _CLASSES = (
     AUTOUV_OT_sync_udim_grid,
     AUTOUV_OT_select_flipped,
     AUTOUV_OT_clear_seams,
+    AUTOUV_OT_save_preset,
+    AUTOUV_OT_delete_preset,
+    AUTOUV_OT_segment_hard_surface,
+    AUTOUV_OT_clear_hs_parts,
 )
 
 

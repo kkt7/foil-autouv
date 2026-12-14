@@ -830,7 +830,7 @@ def _pixel_radius_to_local_3d(
 class AUTOUV_OT_toggle_uv_edit(bpy.types.Operator):
     bl_idname = "uv.autouv_toggle_uv_edit"
     bl_label = "Toggle 3D UV Edit Mode"
-    bl_description = "Enter or exit 3D Viewport UV Edit Mode (forces Edit Mode, enables UV Checker, binds G/R/S to UVs)"
+    bl_description = "Enter or exit 3D Viewport UV Edit Mode (switches to Edit Mode, binds G/R/S to UVs)"
 
     def execute(self, context: bpy.types.Context) -> set[str]:
         global _UV_EDIT_ACTIVE, _AUTO_ENABLED_CHECKER, _UV_EDIT_PREV_MODE, _UV_EDIT_OBJ_NAME
@@ -869,13 +869,7 @@ class AUTOUV_OT_toggle_uv_edit(bpy.types.Operator):
             _UV_EDIT_OBJ_NAME = ""
             _UV_EDIT_PREV_MODE = "OBJECT"
 
-        was_on = checker.is_checker_active(context)
-        if not was_on:
-            ok, _msg = checker.set_checker_active(context, True)
-            _AUTO_ENABLED_CHECKER = bool(ok)
-        else:
-            checker._set_view3d_material_shading(context)
-            _AUTO_ENABLED_CHECKER = False
+        _AUTO_ENABLED_CHECKER = False
 
         if obj is not None and obj.type == "MESH" and obj.mode != "EDIT":
             bpy.ops.object.mode_set(mode="EDIT")
@@ -921,12 +915,7 @@ class AUTOUV_OT_viewport_sculpt(bpy.types.Operator):
         if not obj.data.uv_layers:
             bpy.ops.uv.autouv_unwrap()
 
-        if not checker.is_checker_active(context):
-            ok, _ = checker.set_checker_active(context, True)
-            if ok:
-                _AUTO_ENABLED_CHECKER = True
-        else:
-            checker._set_view3d_material_shading(context)
+        _AUTO_ENABLED_CHECKER = False
         _UV_EDIT_ACTIVE = True
 
         if obj.mode != "EDIT":

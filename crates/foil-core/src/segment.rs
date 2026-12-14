@@ -210,16 +210,20 @@ pub fn build_disk_charts_with_quad_loops(
                 let edge_id = mesh.face_edge_indices[face_id][corner];
                 if let Some(neighbor) = mesh.face_neighbors[face_id][corner] {
                     interior_count += 1;
+                    let is_protected =
+                        mesh.edges[edge_id].seam_cost_mult >= 20.0 && !mesh.edges[edge_id].is_forced_seam;
+                    let crease_cut = config.enable_hard_surface_segmentation
+                        && !is_protected
+                        && effective_crease_deg(
+                            mesh,
+                            &smoothed_normals,
+                            &is_interior_manifold,
+                            face_id,
+                            neighbor,
+                            edge_id,
+                        ) >= hard_crease_deg;
                     if !mesh.edges[edge_id].is_locked_interior
-                        && (mesh.edges[edge_id].is_forced_seam
-                            || effective_crease_deg(
-                                mesh,
-                                &smoothed_normals,
-                                &is_interior_manifold,
-                                face_id,
-                                neighbor,
-                                edge_id,
-                            ) >= hard_crease_deg)
+                        && (mesh.edges[edge_id].is_forced_seam || crease_cut)
                     {
                         sharp_count += 1;
                         continue;
@@ -232,8 +236,9 @@ pub fn build_disk_charts_with_quad_loops(
             }
         }
 
-        let is_cad_like =
-            interior_count > 0 && (sharp_count as f64 / interior_count as f64) >= config.cad_sharp_ratio;
+        let is_cad_like = config.enable_hard_surface_segmentation
+            && interior_count > 0
+            && (sharp_count as f64 / interior_count as f64) >= config.cad_sharp_ratio;
         if is_cad_like && comp_faces.len() > 24 {
             let sub_groups = split_by_normal_cone(
                 mesh,
@@ -249,13 +254,18 @@ pub fn build_disk_charts_with_quad_loops(
         }
     }
 
-    let mut beveled_groups = Vec::with_capacity(raw_groups.len());
-    let mut bevel_caps_split = 0usize;
-    for group in &raw_groups {
-        let (sub_groups, split_caps) = split_beveled_caps(mesh, group, config.bevel_cap_deg);
-        bevel_caps_split += split_caps;
-        beveled_groups.extend(sub_groups);
-    }
+    let (beveled_groups, bevel_caps_split) = if config.enable_hard_surface_segmentation {
+        let mut groups_out = Vec::with_capacity(raw_groups.len());
+        let mut split_total = 0usize;
+        for group in &raw_groups {
+            let (sub_groups, split_caps) = split_beveled_caps(mesh, group, config.bevel_cap_deg);
+            split_total += split_caps;
+            groups_out.extend(sub_groups);
+        }
+        (groups_out, split_total)
+    } else {
+        (raw_groups, 0)
+    };
 
     let mut charts = Vec::new();
     let hard_crease_opt = quad_ctx.map(|_| config.hard_crease_deg);
@@ -884,6 +894,9 @@ fn split_beveled_caps(
                 for &(nbr, ref eids) in &poly_adj[u] {
                     if active_poly[nbr] && !cand_set.contains(&nbr) {
                         for &eid in eids {
+                            if mesh.edges[eid].seam_cost_mult >= 20.0 {
+                                return None;
+                            }
                             rim_edges.push((eid, nbr));
                             let e = &mesh.edges[eid];
                             rim_adj.entry(e.vertex_a).or_default().push(e.vertex_b);
@@ -1272,7 +1285,7 @@ pub(crate) fn straighten_chart_seams_with_organic(
         } else {
             1.0
         };
-        elen * (0.85 * crease_mult + 0.15 * vis_norm) * sym_mult
+        elen * (0.85 * crease_mult + 0.15 * vis_norm) * sym_mult * edge.seam_cost_mult
     };
 
     let mut total_chains_fixed = 0usize;

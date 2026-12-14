@@ -602,7 +602,8 @@ pub(crate) fn find_quad_loop_cut_path(
         let base_cost = len
             * (0.25 + 0.75 * vis_norm)
             * (cut_costs[eid] / len.max(1e-8)).clamp(0.25, 1.8)
-            * mid_mult;
+            * mid_mult
+            * edge.seam_cost_mult;
 
         let ab = steps.len();
         steps.push(DirStep {

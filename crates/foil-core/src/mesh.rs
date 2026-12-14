@@ -14,6 +14,8 @@ pub struct UndirectedEdge {
     pub is_non_manifold: bool,
     pub is_forced_seam: bool,
     pub is_locked_interior: bool,
+    /// Per-edge seam paint cost multiplier (> 1 protects against cuts, < 1 attracts seams).
+    pub seam_cost_mult: f64,
     /// Manifold dual pair: (face_0, face_1) when smoothly paired, else None.
     pub face_pair: Option<(usize, usize)>,
 }
@@ -317,6 +319,7 @@ impl PreparedMesh {
                         is_non_manifold: false,
                         is_forced_seam,
                         is_locked_interior,
+                        seam_cost_mult: 1.0,
                         face_pair: Some((face_0, face_1)),
                     });
                     continue;
@@ -337,6 +340,7 @@ impl PreparedMesh {
                     is_non_manifold: orig_count > 2,
                     is_forced_seam,
                     is_locked_interior: false,
+                    seam_cost_mult: 1.0,
                     face_pair: None,
                 });
             }
@@ -354,6 +358,55 @@ impl PreparedMesh {
             face_areas,
             face_groups,
             edges,
+        }
+    }
+
+    pub fn apply_edge_seam_weights(&mut self, edge_seam_weights: &[([usize; 2], f64)]) {
+        if edge_seam_weights.is_empty() {
+            return;
+        }
+        let mut weight_map: HashMap<(usize, usize), f64> =
+            HashMap::with_capacity_and_hasher(edge_seam_weights.len(), Default::default());
+        for &([va, vb], raw_w) in edge_seam_weights {
+            if !raw_w.is_finite() {
+                continue;
+            }
+            let w = raw_w.clamp(-1.0, 1.0);
+            let key = if va <= vb { (va, vb) } else { (vb, va) };
+            weight_map
+                .entry(key)
+                .and_modify(|prev| {
+                    if w.abs() > prev.abs() || (w < 0.0 && *prev >= 0.0 && w.abs() >= 0.2) {
+                        *prev = w;
+                    }
+                })
+                .or_insert(w);
+        }
+        for edge in &mut self.edges {
+            let orig_a = self
+                .manifold_to_original
+                .get(edge.vertex_a)
+                .copied()
+                .unwrap_or(edge.vertex_a);
+            let orig_b = self
+                .manifold_to_original
+                .get(edge.vertex_b)
+                .copied()
+                .unwrap_or(edge.vertex_b);
+            let key = if orig_a <= orig_b {
+                (orig_a, orig_b)
+            } else {
+                (orig_b, orig_a)
+            };
+            if let Some(&w) = weight_map.get(&key) {
+                edge.seam_cost_mult = if w < 0.0 {
+                    100.0_f64.powf(-w)
+                } else if w > 0.0 {
+                    0.15_f64.powf(w)
+                } else {
+                    1.0
+                };
+            }
         }
     }
 }

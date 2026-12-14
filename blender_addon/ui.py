@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import bpy
 
-from . import checker, island_picker, overlays, uv_viewport_edit
+from . import checker, island_picker, overlays, seam_paint, uv_viewport_edit
 from .operators import (
     AUTOUV_OT_apply_scale,
+    AUTOUV_OT_clear_hs_parts,
     AUTOUV_OT_clear_seams,
+    AUTOUV_OT_delete_preset,
     AUTOUV_OT_merge_islands,
     AUTOUV_OT_preview_seams,
     AUTOUV_OT_redo_selected_island,
     AUTOUV_OT_repack,
+    AUTOUV_OT_save_preset,
+    AUTOUV_OT_segment_hard_surface,
     AUTOUV_OT_select_flipped,
     AUTOUV_OT_split_selected,
     AUTOUV_OT_sync_udim_grid,
@@ -61,9 +65,14 @@ def _draw_autouv_ui(layout: bpy.types.Layout, context: bpy.types.Context, space_
 
     hero_col.separator(factor=0.4)
     preset_row = hero_col.row(align=True)
-    preset_row.use_property_split = True
-    preset_row.use_property_decorate = False
-    preset_row.prop(settings, "preset")
+    preset_sub = preset_row.row(align=True)
+    preset_sub.use_property_split = True
+    preset_sub.use_property_decorate = False
+    preset_sub.prop(settings, "preset")
+    save_op = preset_row.operator(AUTOUV_OT_save_preset.bl_idname, text="", icon="ADD")
+    del_enabled = str(settings.preset).startswith("USER:")
+    if del_enabled:
+        preset_row.operator(AUTOUV_OT_delete_preset.bl_idname, text="", icon="TRASH")
 
     # 3. Active Island Picker Override Card (responsive during viewport picking)
     if space_tag == "v3d" and island_picker.is_picker_active():
@@ -81,14 +90,15 @@ def _draw_autouv_ui(layout: bpy.types.Layout, context: bpy.types.Context, space_
         )
 
         p_col.separator(factor=0.4)
+        hid_txt = f" ({summary['hidden_islands']} hidden)" if summary.get("hidden_islands", 0) > 0 else ""
         p_col.label(
-            text=f"Picking Islands ({summary['picked_islands']} / {summary['total_islands']})",
+            text=f"Picking Islands ({summary['picked_islands']} / {summary['total_islands']}){hid_txt}",
             icon="EYEDROPPER",
         )
         sel_row = p_col.row(align=True)
         sel_row.prop(settings, "picker_select_mode", expand=True)
-        p_col.label(text="Click Toggle • B Box • L Lasso • Shift Add • Alt Remove", icon="INFO")
-        p_col.label(text="J Join • X Split • T Straighten • Esc Exit", icon="KEYINGSET")
+        p_col.label(text="LMB Replace • Shift Toggle • A/Alt+A • Ctrl+I • H/Alt+H", icon="INFO")
+        p_col.label(text="B Box • C Circle • Ctrl+RMB Lasso • J Join • X Split • T Straighten", icon="KEYINGSET")
 
         p_col.separator(factor=0.4)
         join_row = p_col.row(align=True)
@@ -100,6 +110,13 @@ def _draw_autouv_ui(layout: bpy.types.Layout, context: bpy.types.Context, space_
         split_row.scale_y = 1.15
         split_row.operator(island_picker.AUTOUV_OT_picker_split.bl_idname, text="Split Selected", icon="MOD_EXPLODE")
         split_row.prop(settings, "picker_split_count", text="")
+        split_opts = p_col.column(align=True)
+        split_opts.use_property_split = True
+        split_opts.use_property_decorate = False
+        split_opts.prop(settings, "split_balance", slider=True)
+        split_opts.prop(settings, "split_ratio", slider=True)
+        split_opts.prop(settings, "split_direction")
+        p_col.operator(island_picker.AUTOUV_OT_two_point_cut.bl_idname, text="2-Point Loop Cut", icon="EDGESEL")
 
         p_col.separator(factor=0.4)
         str_row = p_col.row(align=True)
@@ -155,6 +172,13 @@ def _draw_autouv_ui(layout: bpy.types.Layout, context: bpy.types.Context, space_
             )
             if uv_edit_on:
                 sub.label(text="G Move • R Rotate • S Scale (UV Only)", icon="INFO")
+            checker_v3d_on = checker.is_checker_active(context)
+            sub.operator(
+                checker.AUTOUV_OT_toggle_checker.bl_idname,
+                text="Remove UV Checker" if checker_v3d_on else "UV Checker",
+                icon="CHECKBOX_HLT" if checker_v3d_on else "UV_SYNC_SELECT",
+                depress=checker_v3d_on,
+            )
 
             sub.separator(factor=0.5)
             brush_box = sub.box()
@@ -226,6 +250,19 @@ def _draw_autouv_ui(layout: bpy.types.Layout, context: bpy.types.Context, space_
         )
 
         sub.separator(factor=0.4)
+        sub.prop(settings, "enable_hard_surface_segmentation")
+        hs_active = overlays.is_hs_parts_active(context)
+        hs_row = sub.row(align=True)
+        hs_row.operator(
+            AUTOUV_OT_segment_hard_surface.bl_idname,
+            text="Segment Hard-Surface Parts",
+            icon="MOD_EDGESPLIT",
+            depress=hs_active,
+        )
+        if hs_active:
+            hs_row.operator(AUTOUV_OT_clear_hs_parts.bl_idname, text="", icon="X")
+
+        sub.separator(factor=0.4)
         sub.prop(settings, "target_islands", slider=True)
         sub.prop(settings, "min_island_faces", slider=True)
 
@@ -234,6 +271,11 @@ def _draw_autouv_ui(layout: bpy.types.Layout, context: bpy.types.Context, space_
         ops_row.operator(AUTOUV_OT_merge_islands.bl_idname, text="Merge Islands", icon="AUTOMERGE_ON")
         ops_row.operator(AUTOUV_OT_split_selected.bl_idname, text="Split Selected", icon="UNLINKED")
         ops_row.prop(settings, "picker_split_count", text="")
+        sub.prop(settings, "split_balance", slider=True)
+        sub.prop(settings, "split_ratio", slider=True)
+        sub.prop(settings, "split_direction")
+        if space_tag == "v3d":
+            sub.operator(island_picker.AUTOUV_OT_two_point_cut.bl_idname, text="2-Point Loop Cut", icon="EDGESEL")
 
     # 7. Seams Section
     hdr, body = layout.panel(f"AUTOUV_PT_{space_tag}_seams", default_closed=False)
@@ -259,6 +301,32 @@ def _draw_autouv_ui(layout: bpy.types.Layout, context: bpy.types.Context, space_
         ops_row = sub.row(align=True)
         ops_row.operator(AUTOUV_OT_redo_selected_island.bl_idname, text="Redo Island", icon="FILE_REFRESH")
         ops_row.operator(AUTOUV_OT_clear_seams.bl_idname, text="Clear Seams", icon="X")
+
+    # 7b. Seam Guidance (Pre-Unwrap Paint) Section
+    hdr, body = layout.panel(f"AUTOUV_PT_{space_tag}_seam_guidance", default_closed=True)
+    hdr.label(text="Seam Guidance (Pre-Unwrap)", icon="BRUSH_DATA")
+    if body is not None:
+        card = body.box()
+        sub = card.column(align=True)
+        sub.use_property_split = True
+        sub.use_property_decorate = False
+
+        if space_tag == "v3d":
+            paint_on = seam_paint.is_seam_paint_active()
+            paint_row = sub.row(align=True)
+            paint_row.scale_y = 1.25
+            paint_row.operator(
+                seam_paint.AUTOUV_OT_seam_paint.bl_idname,
+                text="Exit Seam Paint (Esc)" if paint_on else "Enter Seam Paint",
+                icon="BRUSH_DATA",
+                depress=paint_on,
+            )
+
+        b_row = sub.row(align=True)
+        b_row.prop(settings, "seam_paint_brush", expand=True)
+        sub.prop(settings, "seam_paint_radius", slider=True)
+        sub.prop(settings, "seam_paint_strength", slider=True)
+        sub.operator(seam_paint.AUTOUV_OT_clear_seam_paint.bl_idname, text="Clear Seam Paint", icon="TRASH")
 
     # 8. Straighten Section
     hdr, body = layout.panel(f"AUTOUV_PT_{space_tag}_straighten", default_closed=True)

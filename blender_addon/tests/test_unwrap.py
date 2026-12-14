@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import sys
 from pathlib import Path
+import sys
+import tempfile
 
 import bmesh
 import bpy
@@ -13,7 +14,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import blender_addon
-from blender_addon import checker, island_picker, uv_viewport_edit
+from blender_addon import checker, island_picker, overlays, properties, seam_paint, uv_viewport_edit
 
 
 def _extract_uvs(mesh: bpy.types.Mesh) -> np.ndarray:
@@ -708,7 +709,13 @@ def run_tests() -> None:
         assert bpy.ops.uv.autouv_toggle_uv_edit() == {"FINISHED"}
         assert uv_viewport_edit.is_uv_edit_active()
         assert sculpt_obj.mode == "EDIT", f"Expected Enter 3D UV Edit to switch to EDIT mode, got {sculpt_obj.mode}"
+        assert not checker.is_checker_active(bpy.context), (
+            "UV Checker must stay OFF by default when entering 3D UV Edit Mode"
+        )
+        assert bpy.ops.uv.autouv_toggle_checker() == {"FINISHED"}
         assert checker.is_checker_active(bpy.context)
+        assert bpy.ops.uv.autouv_toggle_checker() == {"FINISHED"}
+        assert not checker.is_checker_active(bpy.context)
         assert "bl_rna" in uv_viewport_edit.VIEW3D_GGT_autouv_transform.__dict__, (
             "3D UV Transform GizmoGroup not registered"
         )
@@ -886,6 +893,175 @@ def run_tests() -> None:
         assert island_picker.apply_island_region_selection({0, 1}, {1, 2}, shift=False, alt=False) == {1, 2}
         assert island_picker.apply_island_region_selection({0, 1}, {1, 2}, shift=True, alt=False) == {0, 1, 2}
         assert island_picker.apply_island_region_selection({0, 1, 2}, {1}, shift=False, alt=True) == {0, 2}
+        assert island_picker.apply_island_region_selection({0, 1, 2}, {1, 2}, shift=False, subtract=True) == {0}
+
+        # 24. Respect Seams OFF default, engine<->preset sync, CUSTOM auto-switch & JSON Save/Delete presets
+        with tempfile.TemporaryDirectory() as tmpdir:
+            properties._PRESETS_PATH_OVERRIDE = Path(tmpdir) / "presets.json"
+            try:
+                settings = bpy.context.scene.autouv_settings
+                assert not settings.respect_seams, "respect_seams must default to False"
+                for pid in ("ORGANIC", "HARD_SURFACE", "CLASSIC", "GAME_FAST", "VFX_UDIM"):
+                    properties.apply_preset_values(settings, pid)
+                    assert not settings.respect_seams, f"Preset {pid} must set respect_seams=False"
+                settings.engine_mode = "ORGANIC"
+                assert settings.preset == "ORGANIC"
+                assert settings.organic_mode is True
+                settings.engine_mode = "CLASSIC"
+                assert settings.preset == "CLASSIC"
+                assert settings.use_quad_loops is False
+                settings.engine_mode = "HARD_SURFACE"
+                assert settings.preset == "HARD_SURFACE"
+                assert settings.use_quad_loops is True
+
+                # Manual change must flip preset to CUSTOM without mutating values
+                settings.margin_px = 14
+                assert settings.preset == "CUSTOM", f"Expected CUSTOM on edit, got {settings.preset}"
+                assert settings.margin_px == 14
+
+                assert bpy.ops.uv.autouv_save_preset(preset_name="StudioTest") == {"FINISHED"}
+                assert settings.preset == "USER:StudioTest"
+                settings.margin_px = 20
+                assert settings.preset == "CUSTOM"
+                settings.preset = "USER:StudioTest"
+                assert settings.margin_px == 14
+                assert bpy.ops.uv.autouv_delete_preset() == {"FINISHED"}
+                assert settings.preset == "HARD_SURFACE"
+                assert "StudioTest" not in properties.load_user_presets()
+            finally:
+                properties._PRESETS_PATH_OVERRIDE = None
+
+        # 25. Pick Islands Blender-style click replace/clear/Shift, Circle & Hide/Reveal helpers
+        assert island_picker.point_in_circle((103.0, 104.0), (100.0, 100.0), 5.0)
+        assert not island_picker.point_in_circle((106.0, 100.0), (100.0, 100.0), 5.0)
+        assert island_picker.apply_click_selection({0, 1}, 2, shift=False) == {2}
+        assert island_picker.apply_click_selection({0, 1}, -1, shift=False) == set()
+        assert island_picker.apply_click_selection({0, 1}, -1, shift=True) == {0, 1}
+        assert island_picker.apply_click_selection({0, 1}, 1, shift=True) == {0}
+        assert island_picker.apply_click_selection({0, 1}, 2, shift=True) == {0, 1, 2}
+
+        p_after, h_after = island_picker.apply_hide_action({1}, 4, set(), "HIDE_SELECTED")
+        assert p_after == set() and h_after == {1}
+        p_unsel, h_unsel = island_picker.apply_hide_action({2}, 4, {1}, "HIDE_UNSELECTED")
+        assert p_unsel == {2} and h_unsel == {0, 1, 3}
+        p_rev, h_rev = island_picker.apply_hide_action(p_unsel, 4, h_unsel, "REVEAL")
+        assert p_rev == {2} and h_rev == set()
+
+        # 26. Balanced quad splitting (50/50 and 25/75) + 2-Point Loop Cut
+        grid_mesh = bpy.data.meshes.new("AutoUV_TestGridMesh")
+        bm_g = bmesh.new()
+        bmesh.ops.create_grid(bm_g, x_segments=8, y_segments=4, size=1.0)
+        for v in bm_g.verts:
+            v.co.x *= 2.0
+        bm_g.to_mesh(grid_mesh)
+        bm_g.free()
+        grid_obj = bpy.data.objects.new("AutoUV_TestGrid", grid_mesh)
+        bpy.context.collection.objects.link(grid_obj)
+        assert len(grid_mesh.polygons) == 32, f"Expected 32 quads, got {len(grid_mesh.polygons)}"
+        _select_only(grid_obj)
+        properties.apply_preset_values(bpy.context.scene.autouv_settings, "HARD_SURFACE")
+        bpy.context.scene.autouv_settings.split_balance = 0.85
+        bpy.context.scene.autouv_settings.split_ratio = 0.50
+        bpy.context.scene.autouv_settings.split_direction = "AUTO_LONGEST"
+        bpy.ops.uv.autouv_unwrap(respect_seams=False, target_islands=1, min_island_faces=0, join_islands=1.0)
+        isls_g0, _ = island_picker.compute_mesh_uv_islands(grid_mesh)
+        assert len(isls_g0) == 1, f"Expected 1 starting grid island, got {len(isls_g0)}"
+
+        sp_half = island_picker.split_uv_islands_on_mesh(
+            grid_obj, set(range(32)), split_count=2, settings=bpy.context.scene.autouv_settings
+        )
+        assert sp_half["islands_after"] == 2, f"Expected 50/50 split -> 2 islands, got {sp_half}"
+        isls_half, _ = island_picker.compute_mesh_uv_islands(grid_mesh)
+        counts_half = sorted(len(x) for x in isls_half)
+        assert abs(counts_half[0] - counts_half[1]) <= 4, f"Expected near-equal quad counts, got {counts_half}"
+
+        # Reset grid to 1 island and split with 25/75 ratio
+        bpy.ops.uv.autouv_unwrap(respect_seams=False, target_islands=1, min_island_faces=0, join_islands=1.0)
+        bpy.context.scene.autouv_settings.split_ratio = 0.25
+        sp_quarter = island_picker.split_uv_islands_on_mesh(
+            grid_obj, set(range(32)), split_count=2, settings=bpy.context.scene.autouv_settings
+        )
+        assert sp_quarter["islands_after"] == 2
+        isls_q, _ = island_picker.compute_mesh_uv_islands(grid_mesh)
+        counts_q = sorted(len(x) for x in isls_q)
+        assert counts_q[0] / 32.0 <= 0.35, f"Expected skewed ~25% split, got {counts_q}"
+
+        # Reset grid to 1 island and run 2-Point Loop Cut across middle seam loop
+        bpy.ops.uv.autouv_unwrap(respect_seams=False, target_islands=1, min_island_faces=0, join_islands=1.0)
+        bm_tpc = bmesh.new()
+        bm_tpc.from_mesh(grid_mesh)
+        bm_tpc.verts.ensure_lookup_table()
+        # Pick two opposite-edge boundary verts nearest x=0
+        top_v = min((v for v in bm_tpc.verts if v.co.y > 0.9), key=lambda v: abs(v.co.x))
+        bot_v = min((v for v in bm_tpc.verts if v.co.y < -0.9), key=lambda v: abs(v.co.x))
+        v1_i, v2_i = top_v.index, bot_v.index
+        bm_tpc.free()
+        tpc_res = island_picker.apply_two_point_loop_cut(grid_obj, v1_i, v2_i, settings=bpy.context.scene.autouv_settings)
+        assert tpc_res["path_edges"] == 4, f"Expected straight 4-edge loop cut on 8x4 grid, got {tpc_res}"
+        assert tpc_res["islands_after"] >= 2, f"Expected 2-Point Loop Cut to create >= 2 islands, got {tpc_res}"
+
+        # 27. Pre-Unwrap Seam Painting: Protect (-1.0) repels seams, Attract (+1.0) pulls seams
+        bpy.ops.mesh.primitive_cylinder_add(vertices=12, radius=1.0, depth=2.0, end_fill_type="NOTHING")
+        cyl_obj = bpy.context.active_object
+        cyl_mesh = cyl_obj.data
+        _select_only(cyl_obj)
+        # Protect x >= -0.5 wall, Attract meridian at (-1.0, 0.0, +/-1.0)
+        for _ in range(4):
+            seam_paint.apply_seam_paint_dab(cyl_obj, (1.0, 0.0, 0.0), radius_3d=2.05, brush_mode="PROTECT", strength=1.0)
+            seam_paint.apply_seam_paint_dab(cyl_obj, (-1.0, 0.0, 1.0), radius_3d=0.45, brush_mode="ATTRACT", strength=1.0)
+            seam_paint.apply_seam_paint_dab(cyl_obj, (-1.0, 0.0, -1.0), radius_3d=0.45, brush_mode="ATTRACT", strength=1.0)
+        w_check = seam_paint.get_vertex_seam_weights(cyl_mesh)
+        assert float(w_check.min()) < -0.5 and float(w_check.max()) > 0.5
+        properties.apply_preset_values(bpy.context.scene.autouv_settings, "HARD_SURFACE")
+        bpy.ops.uv.autouv_unwrap(respect_seams=False, mark_output_seams=True, min_island_faces=0)
+        bm_sp = bmesh.new()
+        bm_sp.from_mesh(cyl_mesh)
+        bm_sp.edges.ensure_lookup_table()
+        bm_sp.verts.ensure_lookup_table()
+        seam_weights = [
+            0.5 * (float(w_check[e.verts[0].index]) + float(w_check[e.verts[1].index]))
+            for e in bm_sp.edges
+            if e.seam
+        ]
+        bm_sp.free()
+        assert len(seam_weights) >= 1, "Open cylinder unwrap must place at least 1 longitudinal seam"
+        assert all(sw >= -0.25 for sw in seam_weights), f"Seam violated protected red region: {seam_weights}"
+        assert any(sw > 0.25 for sw in seam_weights), f"Expected seam attracted to green region: {seam_weights}"
+
+        # 28. Hard-Surface Part Segmentation updates across crease angles & guides unwrap
+        bpy.ops.mesh.primitive_cube_add(size=2.0)
+        hs_obj = bpy.context.active_object
+        hs_mesh = hs_obj.data
+        _select_only(hs_obj)
+        bm_hs = bmesh.new()
+        bm_hs.from_mesh(hs_mesh)
+        bmesh.ops.bevel(bm_hs, geom=list(bm_hs.edges), offset=0.15, segments=1, affect="EDGES")
+        bm_hs.to_mesh(hs_mesh)
+        bm_hs.free()
+        hs_mesh.update()
+
+        bpy.context.scene.autouv_settings.hard_crease_deg = 25.0
+        bpy.context.scene.autouv_settings.bevel_cap_deg = 30.0
+        assert bpy.ops.uv.autouv_segment_hard_surface() == {"FINISHED"}
+        assert overlays.is_hs_parts_active(bpy.context)
+        p_attr_25 = hs_mesh.attributes.get(overlays._HS_PART_FACE_ATTR)
+        assert p_attr_25 is not None
+        vals_25 = np.empty(len(hs_mesh.polygons), dtype=np.int32)
+        p_attr_25.data.foreach_get("value", vals_25)
+        parts_25 = len(set(vals_25.tolist()))
+        assert parts_25 >= 2, f"Expected >= 2 hard-surface parts at 25 deg, got {parts_25}"
+
+        bpy.context.scene.autouv_settings.hard_crease_deg = 85.0
+        bpy.context.scene.autouv_settings.bevel_cap_deg = 90.0
+        assert bpy.ops.uv.autouv_segment_hard_surface() == {"FINISHED"}
+        vals_85 = np.empty(len(hs_mesh.polygons), dtype=np.int32)
+        hs_mesh.attributes.get(overlays._HS_PART_FACE_ATTR).data.foreach_get("value", vals_85)
+        parts_85 = len(set(vals_85.tolist()))
+        assert parts_85 <= parts_25, f"Higher crease threshold should not produce more parts ({parts_25} -> {parts_85})"
+
+        assert bpy.ops.uv.autouv_unwrap(respect_seams=False) == {"FINISHED"}
+        assert bpy.ops.uv.autouv_clear_hs_parts() == {"FINISHED"}
+        assert not overlays.is_hs_parts_active(bpy.context)
 
         print(
             f"PASS: Full AutoUV addon & solver suite verified "
@@ -894,7 +1070,9 @@ def run_tests() -> None:
             f"org_islands={len(islands)}, org_loop_mode={len(o_islands)}, overlays=ok, stack_repeats=ok, "
             f"picker_join=6->{join_res['islands_after']}, picker_split={split_res['islands_after']}, "
             f"tiny_split={split_tiny['islands_after']}, sculpt_grab_relax_pinch_expand=ok, "
-            f"prop_transform_gizmo=ok, merge_edit_mode=6->5->4, graph_colors=ok, box_lasso=ok)"
+            f"prop_transform_gizmo=ok, merge_edit_mode=6->5->4, graph_colors=ok, box_lasso=ok, "
+            f"presets_sync_custom_json=ok, balanced_split={counts_half}, quarter_split={counts_q}, "
+            f"tpc_cut={tpc_res['islands_after']}, seam_paint=ok, hs_parts={parts_25}->{parts_85})"
         )
     finally:
         blender_addon.unregister()

@@ -1612,3 +1612,231 @@ fn oversized_thin_curved_ribbon_splits_for_higher_pack_coverage() {
         cl_stats.pack_scale
     );
 }
+
+#[test]
+fn balanced_split_produces_equal_quads_and_respects_ratio() {
+    // 6x4 quad grid (24 quads, 48 triangles)
+    let make_grid = |nx: usize, ny: usize| -> MeshInput {
+        let mut positions = Vec::new();
+        for y in 0..=ny {
+            for x in 0..=nx {
+                positions.push([x as f64, y as f64, 0.0]);
+            }
+        }
+        let mut faces = Vec::new();
+        let mut face_groups = Vec::new();
+        let mut gid = 0u32;
+        for y in 0..ny {
+            for x in 0..nx {
+                let i0 = y * (nx + 1) + x;
+                let i1 = i0 + 1;
+                let i2 = i0 + (nx + 2);
+                let i3 = i0 + (nx + 1);
+                faces.push([i0, i1, i2]);
+                faces.push([i0, i2, i3]);
+                face_groups.push(gid);
+                face_groups.push(gid);
+                gid += 1;
+            }
+        }
+        MeshInput {
+            positions,
+            faces,
+            forced_seams: Vec::new(),
+            face_groups,
+        }
+    };
+
+    let uv_islands = |uv_out: &foil_core::UvOutput| -> Vec<Vec<usize>> {
+        let nf = uv_out.face_uvs.len();
+        let mut by_uv_v: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
+        for (fi, &tri) in uv_out.face_uvs.iter().enumerate() {
+            for uv_i in tri {
+                by_uv_v.entry(uv_i).or_default().push(fi);
+            }
+        }
+        let mut seen = vec![false; nf];
+        let mut comps = Vec::new();
+        for start in 0..nf {
+            if seen[start] {
+                continue;
+            }
+            seen[start] = true;
+            let mut comp = Vec::new();
+            let mut q = std::collections::VecDeque::from([start]);
+            while let Some(cur) = q.pop_front() {
+                comp.push(cur);
+                for &uv_i in &uv_out.face_uvs[cur] {
+                    if let Some(nbrs) = by_uv_v.get(&uv_i) {
+                        for &nb in nbrs {
+                            if !seen[nb] {
+                                seen[nb] = true;
+                                q.push_back(nb);
+                            }
+                        }
+                    }
+                }
+            }
+            comps.push(comp);
+        }
+        comps
+    };
+
+    let grid = make_grid(6, 4);
+    let mut cfg = UnwrapConfig {
+        min_island_faces: 0,
+        join_islands: 0.0,
+        coaxial_tube_merge: false,
+        target_islands: 2,
+        force_split_to_target: true,
+        split_balance: 0.85,
+        split_ratio: 0.50,
+        ..UnwrapConfig::default()
+    };
+    let (out, stats) = unwrap_and_pack(&grid, &cfg).expect("50/50 split");
+    assert_eq!(stats.chart_count, 2);
+    let charts = uv_islands(&out);
+    assert_eq!(charts.len(), 2);
+    let q_a = charts[0].len() / 2;
+    let q_b = charts[1].len() / 2;
+    assert!(
+        q_a.abs_diff(q_b) <= 2,
+        "expected near-equal quads for 0.5 ratio, got {q_a} vs {q_b}"
+    );
+
+    // 8x4 quad grid (32 quads) with split_ratio = 0.25 -> ~8 and ~24 quads
+    let wide = make_grid(8, 4);
+    cfg.split_ratio = 0.25;
+    let (out_r, stats_r) = unwrap_and_pack(&wide, &cfg).expect("25/75 split");
+    assert_eq!(stats_r.chart_count, 2);
+    let charts_r = uv_islands(&out_r);
+    assert_eq!(charts_r.len(), 2);
+    let small_q = (charts_r[0].len() / 2).min(charts_r[1].len() / 2);
+    let large_q = (charts_r[0].len() / 2).max(charts_r[1].len() / 2);
+    assert!(
+        small_q.abs_diff(8) <= 2 && large_q.abs_diff(24) <= 2,
+        "expected ~8 / ~24 quads for 0.25 ratio, got {small_q} / {large_q}"
+    );
+}
+
+#[test]
+fn seam_guidance_weights_protect_and_attract() {
+    // Open cylinder (8x4 quads): protect one meridian side (x > 0.5), attract opposite (x < -0.5)
+    let segs = 12usize;
+    let rings = 4usize;
+    let mut positions = Vec::new();
+    for r in 0..=rings {
+        for s in 0..segs {
+            let a = (s as f64) * 2.0 * std::f64::consts::PI / (segs as f64);
+            positions.push([a.cos(), a.sin(), r as f64]);
+        }
+    }
+    let mut faces = Vec::new();
+    let mut face_groups = Vec::new();
+    let mut gid = 0u32;
+    for r in 0..rings {
+        for s in 0..segs {
+            let s1 = (s + 1) % segs;
+            let a = r * segs + s;
+            let b = r * segs + s1;
+            let c = (r + 1) * segs + s1;
+            let d = (r + 1) * segs + s;
+            faces.push([a, b, c]);
+            faces.push([a, c, d]);
+            face_groups.push(gid);
+            face_groups.push(gid);
+            gid += 1;
+        }
+    }
+    let mut edge_weights = Vec::new();
+    let mut prot_edges = std::collections::HashSet::new();
+    let mut attr_edges = std::collections::HashSet::new();
+    for tri in &faces {
+        for k in 0..3 {
+            let va = tri[k];
+            let vb = tri[(k + 1) % 3];
+            let mx = 0.5 * (positions[va][0] + positions[vb][0]);
+            let key = if va <= vb { [va, vb] } else { [vb, va] };
+            if mx > 0.6 {
+                edge_weights.push((key, -1.0));
+                prot_edges.insert(key);
+            } else if mx < -0.85 {
+                edge_weights.push((key, 1.0));
+                attr_edges.insert(key);
+            }
+        }
+    }
+    let mesh = MeshInput {
+        positions,
+        faces,
+        forced_seams: Vec::new(),
+        face_groups,
+    };
+    let cfg = UnwrapConfig {
+        edge_seam_weights: edge_weights,
+        ..UnwrapConfig::default()
+    };
+    let seams = foil_core::preview_seams(&mesh, &cfg).expect("preview_seams succeeds");
+    assert!(!seams.is_empty(), "open cylinder needs a meridian cut");
+    for pair in &seams {
+        assert!(
+            !prot_edges.contains(pair),
+            "seam cut crossed protected red edge {pair:?}"
+        );
+    }
+    assert!(
+        seams.iter().any(|pair| attr_edges.contains(pair)),
+        "expected seam to prefer green attracted edges: got {seams:?}"
+    );
+}
+
+#[test]
+fn segment_hard_surface_parts_respects_crease_threshold() {
+    // 4-sided beveled column: 45-degree chamfers around 4 main walls
+    let segs = 8usize;
+    let mut positions = Vec::new();
+    for z in [0.0f64, 1.0] {
+        for i in 0..segs {
+            let a = (i as f64) * 2.0 * std::f64::consts::PI / (segs as f64);
+            positions.push([a.cos(), a.sin(), z]);
+        }
+    }
+    let mut faces = Vec::new();
+    let mut face_groups = Vec::new();
+    for i in 0..segs {
+        let j = (i + 1) % segs;
+        let a = i;
+        let b = j;
+        let c = segs + j;
+        let d = segs + i;
+        faces.push([a, b, c]);
+        faces.push([a, c, d]);
+        face_groups.push(i as u32);
+        face_groups.push(i as u32);
+    }
+    let mesh = MeshInput {
+        positions,
+        faces,
+        forced_seams: Vec::new(),
+        face_groups,
+    };
+
+    let low_thresh = UnwrapConfig {
+        hard_crease_deg: 30.0,
+        ..UnwrapConfig::default()
+    };
+    let high_thresh = UnwrapConfig {
+        hard_crease_deg: 85.0,
+        ..UnwrapConfig::default()
+    };
+    let (parts_low, count_low) =
+        foil_core::segment_hard_surface_parts(&mesh, &low_thresh).expect("seg low");
+    let (parts_high, count_high) =
+        foil_core::segment_hard_surface_parts(&mesh, &high_thresh).expect("seg high");
+    assert_eq!(parts_low.len(), mesh.faces.len());
+    assert_eq!(parts_high.len(), mesh.faces.len());
+    assert!(
+        count_low > count_high,
+        "expected 30° crease to produce more parts than 85°: {count_low} vs {count_high}"
+    );
+}

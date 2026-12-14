@@ -1,7 +1,10 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 
-use foil_core::{pack_existing_uvs, preview_seams, unwrap_and_pack, MeshInput, UnwrapConfig};
+use foil_core::{
+    pack_existing_uvs, preview_seams, segment_hard_surface_parts, unwrap_and_pack, MeshInput,
+    UnwrapConfig,
+};
 
 pub const FOIL_STATUS_OK: i32 = 0;
 pub const FOIL_STATUS_INVALID_INPUT: i32 = 1;
@@ -141,6 +144,25 @@ fn build_mesh_input(
 }
 
 #[repr(C)]
+pub struct FoilPartResult {
+    pub parts_ptr: *mut u32,
+    pub parts_len: usize,
+    pub part_count: u32,
+    pub status: i32,
+}
+
+impl FoilPartResult {
+    fn error(status: i32) -> Self {
+        Self {
+            parts_ptr: std::ptr::null_mut(),
+            parts_len: 0,
+            part_count: 0,
+            status,
+        }
+    }
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FoilUnwrapConfig {
     pub margin_px: u32,
@@ -167,6 +189,13 @@ pub struct FoilUnwrapConfig {
     pub coaxial_tube_merge: bool,
     pub max_merge_stretch: f32,
     pub force_split_to_target: bool,
+    pub split_balance: f32,
+    pub split_ratio: f32,
+    pub split_direction: u8,
+    pub enable_hard_surface_segmentation: bool,
+    pub edge_weight_pairs_ptr: *const u32,
+    pub edge_weight_values_ptr: *const f32,
+    pub edge_weight_count: usize,
 }
 
 impl Default for FoilUnwrapConfig {
@@ -196,12 +225,19 @@ impl Default for FoilUnwrapConfig {
             coaxial_tube_merge: true,
             max_merge_stretch: 3.8,
             force_split_to_target: false,
+            split_balance: 0.85,
+            split_ratio: 0.50,
+            split_direction: 0,
+            enable_hard_surface_segmentation: true,
+            edge_weight_pairs_ptr: std::ptr::null(),
+            edge_weight_values_ptr: std::ptr::null(),
+            edge_weight_count: 0,
         }
     }
 }
 
 impl FoilUnwrapConfig {
-    fn to_core_config(self) -> UnwrapConfig {
+    fn to_core_config_with_weights(self, vertex_count: usize) -> Result<UnwrapConfig, i32> {
         let mut config = UnwrapConfig::default();
         config.margin_px = self.margin_px as usize;
         if self.resolution >= 64 {
@@ -245,7 +281,39 @@ impl FoilUnwrapConfig {
             config.max_merge_stretch = (self.max_merge_stretch as f64).clamp(1.5, 12.0);
         }
         config.force_split_to_target = self.force_split_to_target;
-        config
+        if self.split_balance.is_finite() {
+            config.split_balance = (self.split_balance as f64).clamp(0.0, 1.0);
+        }
+        if self.split_ratio.is_finite() {
+            config.split_ratio = (self.split_ratio as f64).clamp(0.1, 0.9);
+        }
+        config.split_direction = self.split_direction.min(3);
+        config.enable_hard_surface_segmentation = self.enable_hard_surface_segmentation;
+
+        if self.edge_weight_count > 0 {
+            if self.edge_weight_pairs_ptr.is_null() || self.edge_weight_values_ptr.is_null() {
+                return Err(FOIL_STATUS_INVALID_INPUT);
+            }
+            let pair_len = self
+                .edge_weight_count
+                .checked_mul(2)
+                .ok_or(FOIL_STATUS_INVALID_INPUT)?;
+            // SAFETY: Caller guarantees pointers cover `pair_len` and `edge_weight_count` items.
+            let raw_pairs = unsafe { slice::from_raw_parts(self.edge_weight_pairs_ptr, pair_len) };
+            let raw_vals =
+                unsafe { slice::from_raw_parts(self.edge_weight_values_ptr, self.edge_weight_count) };
+            let mut weights = Vec::with_capacity(self.edge_weight_count);
+            for (chunk, &val) in raw_pairs.chunks_exact(2).zip(raw_vals.iter()) {
+                let va = chunk[0] as usize;
+                let vb = chunk[1] as usize;
+                if va >= vertex_count || vb >= vertex_count || !val.is_finite() {
+                    return Err(FOIL_STATUS_INVALID_INPUT);
+                }
+                weights.push(([va, vb], (val as f64).clamp(-1.0, 1.0)));
+            }
+            config.edge_seam_weights = weights;
+        }
+        Ok(config)
     }
 }
 
@@ -403,7 +471,10 @@ pub unsafe extern "C" fn foil_unwrap(
             use_quad_loops,
             ..FoilUnwrapConfig::default()
         };
-        let core_cfg = ffi_cfg.to_core_config();
+        let core_cfg = match ffi_cfg.to_core_config_with_weights(vertex_count) {
+            Ok(cfg) => cfg,
+            Err(status) => return FoilResult::error(status),
+        };
         unwrap_with_core_config(
             positions_ptr,
             vertex_count,
@@ -445,7 +516,10 @@ pub unsafe extern "C" fn foil_unwrap_with_config(
             // SAFETY: Caller guarantees non-null `config_ptr` points to a valid `FoilUnwrapConfig`.
             unsafe { *config_ptr }
         };
-        let core_cfg = ffi_cfg.to_core_config();
+        let core_cfg = match ffi_cfg.to_core_config_with_weights(vertex_count) {
+            Ok(cfg) => cfg,
+            Err(status) => return FoilResult::error(status),
+        };
         unwrap_with_core_config(
             positions_ptr,
             vertex_count,
@@ -592,7 +666,10 @@ pub unsafe extern "C" fn foil_preview_seams_with_config(
             // SAFETY: Caller guarantees non-null `config_ptr` points to a valid `FoilUnwrapConfig`.
             unsafe { *config_ptr }
         };
-        let core_cfg = ffi_cfg.to_core_config();
+        let core_cfg = match ffi_cfg.to_core_config_with_weights(vertex_count) {
+            Ok(cfg) => cfg,
+            Err(status) => return FoilSeamResult::error(status),
+        };
         preview_seams_with_core_config(
             positions_ptr,
             vertex_count,
@@ -619,6 +696,84 @@ pub unsafe extern "C" fn foil_free_seams(result: FoilSeamResult) {
     if !result.edges_ptr.is_null() && result.edges_len > 0 {
         let slice_ptr = std::ptr::slice_from_raw_parts_mut(result.edges_ptr, result.edges_len);
         // SAFETY: `edges_ptr` and `edges_len` came from `Box::<[u32]>::into_raw` in `foil_preview_seams`.
+        drop(unsafe { Box::from_raw(slice_ptr) });
+    }
+}
+
+/// Runs Hard-Surface segmentation (creases, bevel caps, planar/cylindrical patches) without SLIM
+/// flattening or packing, returning per-triangle part IDs.
+///
+/// # Safety
+/// Caller must ensure input buffers cover their declared lengths and `config_ptr` is valid or null.
+#[no_mangle]
+pub unsafe extern "C" fn foil_segment_parts_with_config(
+    positions_ptr: *const f32,
+    vertex_count: usize,
+    faces_ptr: *const u32,
+    face_count: usize,
+    forced_seams_ptr: *const u32,
+    forced_seam_count: usize,
+    face_groups_ptr: *const u32,
+    face_group_count: usize,
+    config_ptr: *const FoilUnwrapConfig,
+) -> FoilPartResult {
+    match catch_unwind(AssertUnwindSafe(|| {
+        let ffi_cfg = if config_ptr.is_null() {
+            FoilUnwrapConfig::default()
+        } else {
+            // SAFETY: Caller guarantees non-null `config_ptr` points to a valid `FoilUnwrapConfig`.
+            unsafe { *config_ptr }
+        };
+        let core_cfg = match ffi_cfg.to_core_config_with_weights(vertex_count) {
+            Ok(cfg) => cfg,
+            Err(status) => return FoilPartResult::error(status),
+        };
+        let input = match build_mesh_input(
+            positions_ptr,
+            vertex_count,
+            faces_ptr,
+            face_count,
+            forced_seams_ptr,
+            forced_seam_count,
+            face_groups_ptr,
+            face_group_count,
+        ) {
+            Ok(input) => input,
+            Err(status) => return FoilPartResult::error(status),
+        };
+        let (parts, part_count) = match segment_hard_surface_parts(&input, &core_cfg) {
+            Ok(res) => res,
+            Err(_) => return FoilPartResult::error(FOIL_STATUS_UNWRAP_ERROR),
+        };
+        let boxed = parts.into_boxed_slice();
+        let parts_len = boxed.len();
+        let parts_ptr = if parts_len == 0 {
+            Box::leak(boxed);
+            std::ptr::null_mut()
+        } else {
+            Box::into_raw(boxed) as *mut u32
+        };
+        FoilPartResult {
+            parts_ptr,
+            parts_len,
+            part_count: part_count as u32,
+            status: FOIL_STATUS_OK,
+        }
+    })) {
+        Ok(result) => result,
+        Err(_) => FoilPartResult::error(FOIL_STATUS_PANIC),
+    }
+}
+
+/// Frees the part ID buffer allocated by `foil_segment_parts_with_config`.
+///
+/// # Safety
+/// `result` must come from `foil_segment_parts_with_config` and must not be freed more than once.
+#[no_mangle]
+pub unsafe extern "C" fn foil_free_parts(result: FoilPartResult) {
+    if !result.parts_ptr.is_null() && result.parts_len > 0 {
+        let slice_ptr = std::ptr::slice_from_raw_parts_mut(result.parts_ptr, result.parts_len);
+        // SAFETY: `parts_ptr` and `parts_len` came from `Box::<[u32]>::into_raw`.
         drop(unsafe { Box::from_raw(slice_ptr) });
     }
 }
@@ -1144,5 +1299,35 @@ mod tests {
         let uvs = unsafe { slice::from_raw_parts(res.uvs_ptr, res.uvs_len) };
         assert!(uvs.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0));
         unsafe { foil_free_result(res) };
+    }
+
+    #[test]
+    fn segment_parts_and_edge_weights_ffi_roundtrip() {
+        let (positions, faces, face_groups) = cube_mesh();
+        let weight_pairs: [u32; 2] = [0, 1];
+        let weight_vals: [f32; 1] = [-1.0];
+        let mut cfg = FoilUnwrapConfig::default();
+        cfg.hard_crease_deg = 45.0;
+        cfg.edge_weight_pairs_ptr = weight_pairs.as_ptr();
+        cfg.edge_weight_values_ptr = weight_vals.as_ptr();
+        cfg.edge_weight_count = 1;
+
+        let parts = unsafe {
+            foil_segment_parts_with_config(
+                positions.as_ptr(),
+                8,
+                faces.as_ptr(),
+                12,
+                std::ptr::null(),
+                0,
+                face_groups.as_ptr(),
+                12,
+                &cfg,
+            )
+        };
+        assert_eq!(parts.status, FOIL_STATUS_OK);
+        assert_eq!(parts.parts_len, 12);
+        assert!(parts.part_count >= 1);
+        unsafe { foil_free_parts(parts) };
     }
 }

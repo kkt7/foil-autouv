@@ -10,6 +10,8 @@ import numpy as np
 
 _PARTS_ATTR = "AutoUV_Parts"
 _DISTORTION_ATTR = "AutoUV_Distortion"
+_HS_PARTS_ATTR = "AutoUV_HS_Parts"
+_HS_PART_FACE_ATTR = "autouv_hs_part"
 _SHADING_BACKUP_KEY = "_autouv_overlay_backup"
 _SEAM_EPS = 1e-4
 
@@ -38,6 +40,148 @@ def is_parts_active(context: bpy.types.Context) -> bool:
             if obj.data.color_attributes.active_color_name == _PARTS_ATTR:
                 return True
     return False
+
+
+def is_hs_parts_active(context: bpy.types.Context) -> bool:
+    for obj in _target_mesh_objects(context):
+        if _HS_PARTS_ATTR in obj.data.color_attributes:
+            if obj.data.color_attributes.active_color_name == _HS_PARTS_ATTR:
+                return True
+    return False
+
+
+def is_obj_hs_parts_active(obj: bpy.types.Object) -> bool:
+    if obj is None or obj.type != "MESH":
+        return False
+    mesh = obj.data
+    return _HS_PARTS_ATTR in mesh.color_attributes and mesh.color_attributes.active_color_name == _HS_PARTS_ATTR
+
+
+def extract_hs_part_boundary_seams(
+    bm: bmesh.types.BMesh, vert_map: dict[int, int] | None = None
+) -> np.ndarray | None:
+    """Return `(S, 2)` uint32 vertex pairs along edges separating different `autouv_hs_part` face IDs."""
+    layer = bm.faces.layers.int.get(_HS_PART_FACE_ATTR)
+    if layer is None:
+        return None
+    bm.edges.ensure_lookup_table()
+    bm.faces.ensure_lookup_table()
+    pairs: list[tuple[int, int]] = []
+    for e in bm.edges:
+        if len(e.link_faces) != 2:
+            continue
+        p0 = int(e.link_faces[0][layer])
+        p1 = int(e.link_faces[1][layer])
+        if p0 == p1:
+            continue
+        va, vb = e.verts[0].index, e.verts[1].index
+        if vert_map is not None:
+            va = vert_map.get(va)
+            vb = vert_map.get(vb)
+            if va is None or vb is None:
+                continue
+        pairs.append((va, vb))
+    if not pairs:
+        return None
+    return np.array(pairs, dtype=np.uint32)
+
+
+def apply_hs_parts_overlay(
+    context: bpy.types.Context,
+    obj: bpy.types.Object,
+    face_parts: np.ndarray,
+    part_count: int,
+) -> None:
+    """Store `autouv_hs_part` face IDs, mark part boundary seams, and color-code parts in viewport."""
+    from . import island_picker
+
+    mesh = obj.data
+    n_polys = len(mesh.polygons)
+    if n_polys == 0 or len(face_parts) != n_polys:
+        return
+
+    _save_and_set_viewport_attribute_shading(context, [obj])
+
+    prev_mode = obj.mode
+    if prev_mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+
+    try:
+        # Persist integer part IDs on FACE domain
+        p_attr = mesh.attributes.get(_HS_PART_FACE_ATTR)
+        if p_attr is None or p_attr.domain != "FACE" or p_attr.data_type != "INT":
+            if p_attr is not None:
+                mesh.attributes.remove(p_attr)
+            p_attr = mesh.attributes.new(name=_HS_PART_FACE_ATTR, type="INT", domain="FACE")
+        p_attr.data.foreach_set("value", np.asarray(face_parts, dtype=np.int32))
+
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(mesh)
+            bm.faces.ensure_lookup_table()
+            bm.edges.ensure_lookup_table()
+            bm.faces.index_update()
+
+            f2p = {fi: int(face_parts[fi]) for fi in range(n_polys)}
+            n_parts = max(1, int(part_count), max(f2p.values(), default=0) + 1)
+            parts_list: list[list[int]] = [[] for _ in range(n_parts)]
+            for fi, pid in f2p.items():
+                parts_list[pid].append(fi)
+
+            for e in bm.edges:
+                if len(e.link_faces) == 2:
+                    e.seam = f2p[e.link_faces[0].index] != f2p[e.link_faces[1].index]
+                else:
+                    e.seam = False
+            bm.to_mesh(mesh)
+
+            colors = island_picker.assign_island_graph_colors(bm, parts_list, f2p)
+        finally:
+            bm.free()
+
+        n_polys = len(mesh.polygons)
+        poly_loop_starts = np.empty(n_polys, dtype=np.int32)
+        poly_loop_totals = np.empty(n_polys, dtype=np.int32)
+        mesh.polygons.foreach_get("loop_start", poly_loop_starts)
+        mesh.polygons.foreach_get("loop_total", poly_loop_totals)
+
+        loop_colors = np.zeros((len(mesh.loops), 4), dtype=np.float32)
+        for pid, faces in enumerate(parts_list):
+            col = colors[pid] if pid < len(colors) else (0.7, 0.7, 0.7, 1.0)
+            for fi in faces:
+                s = int(poly_loop_starts[fi])
+                t = int(poly_loop_totals[fi])
+                loop_colors[s : s + t] = col
+
+        _write_corner_color_attribute(mesh, _HS_PARTS_ATTR, loop_colors)
+    finally:
+        if prev_mode != "OBJECT" and obj.name in bpy.data.objects:
+            context.view_layer.objects.active = obj
+            bpy.ops.object.mode_set(mode=prev_mode)
+
+
+def clear_hs_parts_overlay(context: bpy.types.Context, objs: list[bpy.types.Object]) -> None:
+    if not objs:
+        return
+    active = context.active_object
+    prev_mode = active.mode if active is not None else "OBJECT"
+    if active is not None and prev_mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+    try:
+        for obj in objs:
+            mesh = obj.data
+            for name in (_HS_PARTS_ATTR,):
+                attr = mesh.color_attributes.get(name)
+                if attr is not None:
+                    mesh.color_attributes.remove(attr)
+            f_attr = mesh.attributes.get(_HS_PART_FACE_ATTR)
+            if f_attr is not None:
+                mesh.attributes.remove(f_attr)
+        _restore_viewport_shading(context, objs)
+    finally:
+        if active is not None and prev_mode != "OBJECT" and active.name in bpy.data.objects:
+            context.view_layer.objects.active = active
+            bpy.ops.object.mode_set(mode=prev_mode)
 
 
 def _save_and_set_viewport_attribute_shading(context: bpy.types.Context, objs: list[bpy.types.Object]) -> None:
@@ -70,7 +214,7 @@ def _restore_viewport_shading(context: bpy.types.Context, objs: list[bpy.types.O
             if prev_attr and prev_attr in mesh.color_attributes:
                 mesh.color_attributes.active_color_name = prev_attr
             del obj[_SHADING_BACKUP_KEY]
-        for attr_name in (_PARTS_ATTR, _DISTORTION_ATTR):
+        for attr_name in (_PARTS_ATTR, _DISTORTION_ATTR, _HS_PARTS_ATTR):
             attr = mesh.color_attributes.get(attr_name)
             if attr is not None:
                 mesh.color_attributes.remove(attr)

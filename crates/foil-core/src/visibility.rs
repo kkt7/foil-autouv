@@ -95,7 +95,7 @@ pub fn compute_cut_costs_weighted(
             } else {
                 1.20
             };
-            base_len * vis_factor * crease_factor
+            base_len * vis_factor * crease_factor * edge.seam_cost_mult
         })
         .collect()
 }

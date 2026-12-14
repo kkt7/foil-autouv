@@ -125,6 +125,33 @@ pub struct UnwrapConfig {
     /// Force iterative best-split until at least `target_islands` charts exist (used by Pick Mode Split Selected).
     #[serde(default)]
     pub force_split_to_target: bool,
+    /// Weight (`0.0..=1.0`) for equal-quad / ratio balance when splitting islands.
+    #[serde(default = "default_split_balance")]
+    pub split_balance: f64,
+    /// Target fraction (`0.1..=0.9`) for primary child when splitting an island.
+    #[serde(default = "default_split_ratio")]
+    pub split_ratio: f64,
+    /// Split orientation preference: 0=AutoLongest, 1=Horizontal, 2=Vertical, 3=Distortion.
+    #[serde(default)]
+    pub split_direction: u8,
+    /// Enable hard-surface dihedral crease, normal-cone, and bevel-cap pre-segmentation.
+    #[serde(default = "default_enable_hard_surface_segmentation")]
+    pub enable_hard_surface_segmentation: bool,
+    /// Optional per-edge `(vertex_pair, weight_in_-1_to_1)` seam guidance multipliers.
+    #[serde(default)]
+    pub edge_seam_weights: Vec<([usize; 2], f64)>,
+}
+
+fn default_split_balance() -> f64 {
+    0.85
+}
+
+fn default_split_ratio() -> f64 {
+    0.50
+}
+
+fn default_enable_hard_surface_segmentation() -> bool {
+    true
 }
 
 fn default_use_quad_loops() -> bool {
@@ -247,6 +274,11 @@ impl Default for UnwrapConfig {
             coaxial_tube_merge: default_coaxial_tube_merge(),
             max_merge_stretch: default_max_merge_stretch(),
             force_split_to_target: false,
+            split_balance: default_split_balance(),
+            split_ratio: default_split_ratio(),
+            split_direction: 0,
+            enable_hard_surface_segmentation: default_enable_hard_surface_segmentation(),
+            edge_seam_weights: Vec::new(),
         }
     }
 }
@@ -422,7 +454,7 @@ fn normalize_to_unit_size(input: &MeshInput) -> MeshInput {
 /// Exported meshes often repeat a vertex once per normal or per old UV island. Without welding
 /// every repeat reads as an open border, so a model can fall apart into one chart per polygon.
 /// A face that would collapse (two corners at one place) keeps its own vertices.
-fn weld_coincident_positions(input: &MeshInput) -> MeshInput {
+fn weld_coincident_positions_with_map(input: &MeshInput) -> (MeshInput, Vec<usize>) {
     let mut index_by_position: std::collections::HashMap<[u64; 3], usize> =
         std::collections::HashMap::with_capacity(input.positions.len());
     let mut welded_positions: Vec<[f64; 3]> = Vec::with_capacity(input.positions.len());
@@ -442,7 +474,7 @@ fn weld_coincident_positions(input: &MeshInput) -> MeshInput {
         welded_index.push(index);
     }
     if welded_positions.len() == input.positions.len() {
-        return input.clone();
+        return (input.clone(), (0..input.positions.len()).collect());
     }
 
     let mut welded_faces = Vec::with_capacity(input.faces.len());
@@ -467,12 +499,43 @@ fn weld_coincident_positions(input: &MeshInput) -> MeshInput {
         .map(|seam| [welded_index[seam[0]], welded_index[seam[1]]])
         .collect();
 
-    MeshInput {
-        positions: welded_positions,
-        faces: welded_faces,
-        forced_seams: welded_seams,
-        face_groups: input.face_groups.clone(),
+    (
+        MeshInput {
+            positions: welded_positions,
+            faces: welded_faces,
+            forced_seams: welded_seams,
+            face_groups: input.face_groups.clone(),
+        },
+        welded_index,
+    )
+}
+
+fn prepare_mesh_with_weights(
+    input: &MeshInput,
+    config: &UnwrapConfig,
+) -> mesh::PreparedMesh {
+    let (pipeline_input, vert_map) = if config.weld_positions {
+        let (welded, vmap) = weld_coincident_positions_with_map(input);
+        (normalize_to_unit_size(&welded), Some(vmap))
+    } else {
+        (normalize_to_unit_size(input), None)
+    };
+    let mut prepared = mesh::PreparedMesh::from_input(&pipeline_input);
+    if !config.edge_seam_weights.is_empty() {
+        let vcount = input.positions.len();
+        let mapped: Vec<([usize; 2], f64)> = config
+            .edge_seam_weights
+            .iter()
+            .filter(|([a, b], _)| *a < vcount && *b < vcount)
+            .map(|([a, b], w)| {
+                let ma = vert_map.as_ref().map_or(*a, |m| m[*a]);
+                let mb = vert_map.as_ref().map_or(*b, |m| m[*b]);
+                ([ma, mb], *w)
+            })
+            .collect();
+        prepared.apply_edge_seam_weights(&mapped);
     }
+    prepared
 }
 
 fn count_manifold_components(prepared: &mesh::PreparedMesh) -> usize {
@@ -512,12 +575,7 @@ pub fn unwrap_and_pack(
 
     let mut timer = StageTimer::start();
     // Weld on the input coordinates: scaling can round two distinct places to one.
-    let pipeline_input = if config.weld_positions {
-        normalize_to_unit_size(&weld_coincident_positions(input))
-    } else {
-        normalize_to_unit_size(input)
-    };
-    let prepared = mesh::PreparedMesh::from_input(&pipeline_input);
+    let prepared = prepare_mesh_with_weights(input, config);
     let manifold_component_count = count_manifold_components(&prepared);
     let prep_ms = timer.elapsed_ms_and_reset();
 
@@ -623,12 +681,7 @@ pub fn preview_seams(input: &MeshInput, config: &UnwrapConfig) -> Result<Vec<[us
     }
     validate_input(input)?;
 
-    let pipeline_input = if config.weld_positions {
-        normalize_to_unit_size(&weld_coincident_positions(input))
-    } else {
-        normalize_to_unit_size(input)
-    };
-    let prepared = mesh::PreparedMesh::from_input(&pipeline_input);
+    let prepared = prepare_mesh_with_weights(input, config);
     let effective_rays = if config.fast_mode {
         config.rays_per_edge.min(12)
     } else {
@@ -697,6 +750,69 @@ pub fn preview_seams(input: &MeshInput, config: &UnwrapConfig) -> Result<Vec<[us
     Ok(out)
 }
 
+/// Runs hard-surface segmentation (creases, bevel caps, planar/cylindrical patches) without SLIM
+/// flattening or packing, returning deterministic per-triangle part IDs and total part count.
+pub fn segment_hard_surface_parts(
+    input: &MeshInput,
+    config: &UnwrapConfig,
+) -> Result<(Vec<u32>, usize), String> {
+    if input.positions.is_empty() || input.faces.is_empty() {
+        return Err("Input mesh has no vertices or faces".to_string());
+    }
+    validate_input(input)?;
+
+    let mut seg_cfg = config.clone();
+    seg_cfg.organic_mode = false;
+    seg_cfg.enable_hard_surface_segmentation = true;
+
+    let prepared = prepare_mesh_with_weights(input, &seg_cfg);
+    let effective_rays = if seg_cfg.fast_mode {
+        seg_cfg.rays_per_edge.min(12)
+    } else {
+        seg_cfg.rays_per_edge
+    };
+    let edge_visibilities = visibility::compute_edge_visibility(&prepared, effective_rays);
+    let mut cut_costs = visibility::compute_cut_costs_weighted(
+        &prepared,
+        &edge_visibilities,
+        seg_cfg.visibility_weight,
+    );
+    if seg_cfg.symmetry_x {
+        visibility::apply_x_symmetry_seam_bias(&prepared, &mut cut_costs);
+    }
+
+    let (mut disks, _) = if seg_cfg.use_quad_loops {
+        let quad_graph = quad_loops::QuadLoopGraph::build_with_turn_penalty(
+            &prepared,
+            seg_cfg.quad_loop_turn_penalty,
+        );
+        let sym = quad_loops::XSymmetryMap::build(&prepared, seg_cfg.symmetry_x);
+        if sym.active {
+            sym.symmetrize_scalar_edges(&mut cut_costs);
+        }
+        segment::build_disk_charts_with_quad_loops(
+            &prepared,
+            &cut_costs,
+            &seg_cfg,
+            Some((&quad_graph, &sym)),
+        )
+    } else {
+        segment::build_disk_charts_with_stats(&prepared, &cut_costs, &seg_cfg)
+    };
+
+    disks.sort_by_key(|d| d.global_faces.iter().copied().min().unwrap_or(usize::MAX));
+    let mut face_parts = vec![0u32; input.faces.len()];
+    for (part_id, disk) in disks.iter().enumerate() {
+        let pid = part_id as u32;
+        for &fid in &disk.global_faces {
+            if fid < face_parts.len() {
+                face_parts[fid] = pid;
+            }
+        }
+    }
+    Ok((face_parts, disks.len()))
+}
+
 /// Packs pre-existing per-triangle-corner UVs without re-cutting seams, equalizing texel
 /// density and respecting `axis_align_rects`, `orient_uvs`, `stack_repeats`, and UDIMs.
 pub fn pack_existing_uvs(
@@ -717,12 +833,7 @@ pub fn pack_existing_uvs(
     }
 
     let mut timer = StageTimer::start();
-    let pipeline_input = if config.weld_positions {
-        normalize_to_unit_size(&weld_coincident_positions(input))
-    } else {
-        normalize_to_unit_size(input)
-    };
-    let prepared = mesh::PreparedMesh::from_input(&pipeline_input);
+    let prepared = prepare_mesh_with_weights(input, config);
     let manifold_component_count = count_manifold_components(&prepared);
     let prep_ms = timer.elapsed_ms_and_reset();
 

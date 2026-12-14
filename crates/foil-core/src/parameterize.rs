@@ -4157,14 +4157,16 @@ fn split_charts_to_target(
             let mut poly_ids: HashSet<u32> = HashSet::default();
             for &gf in &chart.disk.global_faces {
                 poly_ids.insert(mesh.face_groups[gf]);
-                if poly_ids.len() >= 2 {
-                    break;
-                }
             }
             if poly_ids.len() < 2 {
                 continue;
             }
-            let score = chart.area_3d.max(1e-12) * chart.sym_dirichlet_mean.max(1.0);
+            let base = chart.area_3d.max(1e-12) * chart.sym_dirichlet_mean.max(1.0);
+            let score = if config.split_balance >= 0.5 {
+                (poly_ids.len() as f64) * 1000.0 + base
+            } else {
+                base
+            };
             if score > best_score {
                 best_score = score;
                 best_idx = Some(idx);
@@ -4175,30 +4177,66 @@ fn split_charts_to_target(
             break;
         };
 
-        let split_opt = if config.organic_mode {
-            if let Some((qg, sym)) = quad_ctx {
-                split_distorted_chart_organic(mesh, &charts[idx], qg, sym, cut_costs, 1)
-                    .or_else(|| split_distorted_chart(mesh, &charts[idx], cut_costs))
-                    .or_else(|| bisect_chart_by_longest_axis(mesh, &charts[idx]))
+        let remaining = (target - charts.len() + 1).max(2);
+        let raw_ratio = config.split_ratio.clamp(0.1, 0.9);
+        let step_ratio = if target == 2 || (raw_ratio - 0.5).abs() >= 0.05 {
+            raw_ratio
+        } else {
+            (1.0 / (remaining as f64)).clamp(0.1, 0.9)
+        };
+
+        let balanced = find_balanced_quad_loop_split(
+            mesh,
+            &charts[idx],
+            cut_costs,
+            config,
+            quad_ctx,
+            step_ratio,
+        );
+
+        let (mut part_a, mut part_b, turn_frac) = if let Some(res) = balanced {
+            res
+        } else {
+            let fallback = if config.organic_mode {
+                if let Some((qg, sym)) = quad_ctx {
+                    split_distorted_chart_organic(mesh, &charts[idx], qg, sym, cut_costs, 1)
+                        .or_else(|| split_distorted_chart(mesh, &charts[idx], cut_costs))
+                        .or_else(|| bisect_chart_by_longest_axis(mesh, &charts[idx]))
+                } else {
+                    split_distorted_chart(mesh, &charts[idx], cut_costs)
+                        .or_else(|| bisect_chart_by_longest_axis(mesh, &charts[idx]))
+                }
             } else {
                 split_distorted_chart(mesh, &charts[idx], cut_costs)
                     .or_else(|| bisect_chart_by_longest_axis(mesh, &charts[idx]))
-            }
-        } else {
-            split_distorted_chart(mesh, &charts[idx], cut_costs)
-                .or_else(|| bisect_chart_by_longest_axis(mesh, &charts[idx]))
+            };
+            let Some((pa, pb)) = fallback else {
+                unsplitable.insert(idx);
+                continue;
+            };
+            (pa, pb, 0.25)
         };
 
-        let Some((mut part_a, mut part_b)) = split_opt else {
-            unsplitable.insert(idx);
-            continue;
-        };
         if part_a.is_empty() || part_b.is_empty() {
             unsplitable.insert(idx);
             continue;
         }
 
-        if quad_ctx.is_some() && part_a.len() + part_b.len() >= 4 {
+        if quad_ctx.is_some() && turn_frac > 0.01 && part_a.len() + part_b.len() >= 4 {
+            let poly_count_of = |faces_list: &[usize]| -> usize {
+                faces_list
+                    .iter()
+                    .map(|&gf| mesh.face_groups[gf])
+                    .collect::<HashSet<u32>>()
+                    .len()
+            };
+            let orig_pa = poly_count_of(&part_a);
+            let orig_pb = poly_count_of(&part_b);
+            let orig_tot = (orig_pa + orig_pb).max(1) as f64;
+            let orig_err = ((orig_pa as f64 / orig_tot) - step_ratio)
+                .abs()
+                .min(((orig_pb as f64 / orig_tot) - step_ratio).abs());
+
             let mut local_chart = vec![usize::MAX; mesh.faces.len()];
             for &f in &part_a {
                 local_chart[f] = 0;
@@ -4217,8 +4255,16 @@ fn split_charts_to_target(
                 }
             }
             if !next_a.is_empty() && !next_b.is_empty() {
-                part_a = next_a;
-                part_b = next_b;
+                let new_pa = poly_count_of(&next_a);
+                let new_pb = poly_count_of(&next_b);
+                let new_tot = (new_pa + new_pb).max(1) as f64;
+                let new_err = ((new_pa as f64 / new_tot) - step_ratio)
+                    .abs()
+                    .min(((new_pb as f64 / new_tot) - step_ratio).abs());
+                if new_err <= orig_err + 0.04 {
+                    part_a = next_a;
+                    part_b = next_b;
+                }
             }
         }
 
@@ -4267,6 +4313,450 @@ fn split_charts_to_target(
     }
 
     splits_done
+}
+
+fn chart_uv_world_axes(chart: &ParameterizedChart) -> ([f64; 3], [f64; 3]) {
+    let mut du_acc = [0.0f64; 3];
+    let mut dv_acc = [0.0f64; 3];
+    for tri in &chart.disk.local_faces {
+        let p0 = chart.disk.local_positions[tri[0]];
+        let p1 = chart.disk.local_positions[tri[1]];
+        let p2 = chart.disk.local_positions[tri[2]];
+        let u0 = chart.uvs[tri[0]];
+        let u1 = chart.uvs[tri[1]];
+        let u2 = chart.uvs[tri[2]];
+        let e1 = sub3(p1, p0);
+        let e2 = sub3(p2, p0);
+        let area = 0.5 * norm_sq3(cross3(e1, e2)).sqrt();
+        if area <= 1e-12 {
+            continue;
+        }
+        let du1 = u1[0] - u0[0];
+        let dv1 = u1[1] - u0[1];
+        let du2 = u2[0] - u0[0];
+        let dv2 = u2[1] - u0[1];
+        let det = du1 * dv2 - du2 * dv1;
+        if det.abs() > 1e-10 {
+            let dp_du = sub3(
+                [e1[0] * dv2 / det, e1[1] * dv2 / det, e1[2] * dv2 / det],
+                [e2[0] * dv1 / det, e2[1] * dv1 / det, e2[2] * dv1 / det],
+            );
+            let dp_dv = sub3(
+                [e2[0] * du1 / det, e2[1] * du1 / det, e2[2] * du1 / det],
+                [e1[0] * du2 / det, e1[1] * du2 / det, e1[2] * du2 / det],
+            );
+            for k in 0..3 {
+                du_acc[k] += dp_du[k] * area;
+                dv_acc[k] += dp_dv[k] * area;
+            }
+        }
+    }
+    let norm_or = |v: [f64; 3], fallback: [f64; 3]| -> [f64; 3] {
+        let l = norm_sq3(v).sqrt();
+        if l > 1e-10 {
+            [v[0] / l, v[1] / l, v[2] / l]
+        } else {
+            fallback
+        }
+    };
+    (norm_or(du_acc, [1.0, 0.0, 0.0]), norm_or(dv_acc, [0.0, 1.0, 0.0]))
+}
+
+fn find_balanced_quad_loop_split(
+    mesh: &PreparedMesh,
+    chart: &ParameterizedChart,
+    cut_costs: &[f64],
+    config: &UnwrapConfig,
+    quad_ctx: Option<(&QuadLoopGraph, &XSymmetryMap)>,
+    step_ratio: f64,
+) -> Option<(Vec<usize>, Vec<usize>, f64)> {
+    let mut poly_slots: HashMap<u32, usize> = HashMap::default();
+    let mut poly_members: Vec<Vec<usize>> = Vec::new();
+    for &gf in &chart.disk.global_faces {
+        let gid = mesh.face_groups[gf];
+        if let Some(&slot) = poly_slots.get(&gid) {
+            poly_members[slot].push(gf);
+        } else {
+            let slot = poly_members.len();
+            poly_slots.insert(gid, slot);
+            poly_members.push(vec![gf]);
+        }
+    }
+    let total_polys = poly_members.len();
+    if total_polys < 2 {
+        return None;
+    }
+
+    let chart_face_set: HashSet<usize> = chart.disk.global_faces.iter().copied().collect();
+    let mut poly_edge_map: Vec<HashMap<usize, Vec<usize>>> = vec![HashMap::default(); total_polys];
+    let mut interior_edge_slots: HashMap<usize, (usize, usize)> = HashMap::default();
+    let mut boundary_verts: HashSet<usize> = HashSet::default();
+
+    for &gf in &chart.disk.global_faces {
+        let sa = poly_slots[&mesh.face_groups[gf]];
+        for corner in 0..3 {
+            let eid = mesh.face_edge_indices[gf][corner];
+            let edge = &mesh.edges[eid];
+            let is_internal = mesh.face_neighbors[gf][corner]
+                .is_some_and(|nbr| chart_face_set.contains(&nbr) && !edge.is_forced_seam);
+            if is_internal {
+                let nbr = mesh.face_neighbors[gf][corner].unwrap();
+                let sb = poly_slots[&mesh.face_groups[nbr]];
+                if sa != sb && !edge.is_locked_interior {
+                    poly_edge_map[sa].entry(sb).or_default().push(eid);
+                    interior_edge_slots.insert(eid, (sa.min(sb), sa.max(sb)));
+                }
+            } else {
+                boundary_verts.insert(mesh.faces[gf][corner]);
+                boundary_verts.insert(mesh.faces[gf][(corner + 1) % 3]);
+            }
+        }
+    }
+
+    let mut poly_adj: Vec<Vec<(usize, Vec<usize>)>> = vec![Vec::new(); total_polys];
+    for (sa, map) in poly_edge_map.into_iter().enumerate() {
+        let mut items: Vec<(usize, Vec<usize>)> = map.into_iter().collect();
+        for (_, eids) in &mut items {
+            eids.sort_unstable();
+            eids.dedup();
+        }
+        items.sort_unstable_by_key(|(sb, _)| *sb);
+        poly_adj[sa] = items;
+    }
+
+    let mut min_p = [f64::INFINITY; 3];
+    let mut max_p = [f64::NEG_INFINITY; 3];
+    let mut centroids: Vec<[f64; 3]> = Vec::with_capacity(total_polys);
+    for members in &poly_members {
+        let mut c = [0.0f64; 3];
+        let mut cnt = 0usize;
+        for &gf in members {
+            for &v in &mesh.faces[gf] {
+                let p = mesh.positions[v];
+                for k in 0..3 {
+                    min_p[k] = min_p[k].min(p[k]);
+                    max_p[k] = max_p[k].max(p[k]);
+                    c[k] += p[k];
+                }
+                cnt += 1;
+            }
+        }
+        let inv = 1.0 / (cnt.max(1) as f64);
+        centroids.push([c[0] * inv, c[1] * inv, c[2] * inv]);
+    }
+
+    let spans = [
+        (max_p[0] - min_p[0], [1.0, 0.0, 0.0]),
+        (max_p[1] - min_p[1], [0.0, 1.0, 0.0]),
+        (max_p[2] - min_p[2], [0.0, 0.0, 1.0]),
+    ];
+    let mut axis_order = spans;
+    axis_order.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let longest_axis = axis_order[0].1;
+    let second_axis = axis_order[1].1;
+
+    let (uv_u_axis, uv_v_axis) = chart_uv_world_axes(chart);
+    let directional = config.split_direction == 1 || config.split_direction == 2;
+    let primary_axis = match config.split_direction {
+        1 => uv_v_axis, // HORIZONTAL cut runs along U, separating polygons along V
+        2 => uv_u_axis, // VERTICAL cut runs along V, separating polygons along U
+        _ => longest_axis,
+    };
+
+    let local_qg_owner;
+    let qg: &QuadLoopGraph = if let Some((existing_qg, _)) = quad_ctx {
+        existing_qg
+    } else {
+        local_qg_owner = QuadLoopGraph::build_with_turn_penalty(mesh, config.quad_loop_turn_penalty);
+        &local_qg_owner
+    };
+
+    let keep_largest_local = |assign: &mut [bool], target: bool| {
+        let mut seen = vec![false; total_polys];
+        let mut comps: Vec<(usize, Vec<usize>)> = Vec::new();
+        for start in 0..total_polys {
+            if assign[start] != target || seen[start] {
+                continue;
+            }
+            let mut q = VecDeque::new();
+            let mut comp = Vec::new();
+            seen[start] = true;
+            q.push_back(start);
+            while let Some(cur) = q.pop_front() {
+                comp.push(cur);
+                for &(nbr, _) in &poly_adj[cur] {
+                    if assign[nbr] == target && !seen[nbr] {
+                        seen[nbr] = true;
+                        q.push_back(nbr);
+                    }
+                }
+            }
+            comps.push((comp.len(), comp));
+        }
+        if comps.len() > 1 {
+            comps.sort_by(|a, b| b.0.cmp(&a.0));
+            for (_, comp) in comps.into_iter().skip(1) {
+                for s in comp {
+                    assign[s] = !target;
+                }
+            }
+        }
+    };
+
+    let balance_w = config.split_balance.clamp(0.0, 1.0);
+    let mut best_score = f64::INFINITY;
+    let mut best_assign: Option<Vec<bool>> = None;
+    let mut best_turn_frac = 0.0f64;
+
+    let mut eval_partition = |mut assign_a: Vec<bool>, distortion_bonus: f64| {
+        keep_largest_local(&mut assign_a, true);
+        keep_largest_local(&mut assign_a, false);
+        let poly_a = assign_a.iter().filter(|&&x| x).count();
+        let poly_b = total_polys.saturating_sub(poly_a);
+        if poly_a == 0 || poly_b == 0 {
+            return;
+        }
+
+        let frac_a = (poly_a as f64) / (total_polys as f64);
+        let ratio_err = if directional {
+            (frac_a - step_ratio).abs()
+        } else {
+            (frac_a - step_ratio)
+                .abs()
+                .min((1.0 - frac_a - step_ratio).abs())
+        };
+
+        let mut cut_len = 0.0f64;
+        let mut weighted_cost = 0.0f64;
+        let mut has_protected = false;
+        let mut vert_cut_edges: HashMap<usize, Vec<usize>> = HashMap::default();
+        for sa in 0..total_polys {
+            if !assign_a[sa] {
+                continue;
+            }
+            for &(sb, ref eids) in &poly_adj[sa] {
+                if !assign_a[sb] {
+                    for &eid in eids {
+                        let edge = &mesh.edges[eid];
+                        let elen = edge.length.max(1e-8);
+                        cut_len += elen;
+                        weighted_cost += cut_costs[eid];
+                        if edge.seam_cost_mult >= 20.0 {
+                            has_protected = true;
+                        }
+                        vert_cut_edges.entry(edge.vertex_a).or_default().push(eid);
+                        vert_cut_edges.entry(edge.vertex_b).or_default().push(eid);
+                    }
+                }
+            }
+        }
+
+        let mut straight_cnt = 0usize;
+        let mut junc_cnt = 0usize;
+        for (&v, es) in &vert_cut_edges {
+            if es.len() == 2 {
+                junc_cnt += 1;
+                if qg.opposite_edge(v, es[0]) == Some(es[1]) {
+                    straight_cnt += 1;
+                }
+            } else if es.len() > 2 {
+                junc_cnt += 1;
+            }
+        }
+        let turn_frac = if junc_cnt > 0 {
+            1.0 - (straight_cnt as f64 / junc_cnt as f64)
+        } else {
+            0.0
+        };
+
+        let mut ca = [0.0f64; 3];
+        let mut cb = [0.0f64; 3];
+        for s in 0..total_polys {
+            let dst = if assign_a[s] { &mut ca } else { &mut cb };
+            for k in 0..3 {
+                dst[k] += centroids[s][k];
+            }
+        }
+        for k in 0..3 {
+            ca[k] /= poly_a as f64;
+            cb[k] /= poly_b as f64;
+        }
+        let delta_c = crate::mesh::normalize3(sub3(cb, ca)).0;
+        let dir_pen = if directional {
+            let d = dot3(delta_c, primary_axis);
+            4.0 * (1.0 - d.abs()) + if d < 0.0 { 0.35 } else { 0.0 }
+        } else {
+            0.5 * (1.0 - dot3(delta_c, longest_axis).abs())
+        };
+
+        let mean_cost = (weighted_cost / cut_len.max(1e-8)).clamp(0.0, 200.0);
+        let prot_pen = if has_protected { 500.0 } else { 0.0 };
+        let score = balance_w * 24.0 * ratio_err
+            + 2.5 * turn_frac
+            + (1.0 - 0.65 * balance_w) * mean_cost
+            + prot_pen
+            + dir_pen
+            + distortion_bonus;
+
+        if score < best_score {
+            best_score = score;
+            best_assign = Some(assign_a);
+            best_turn_frac = turn_frac;
+        }
+    };
+
+    // (a) Pure valence-4 quad-loop chords across the chart.
+    let mut interior_vert_edges: HashMap<usize, Vec<usize>> = HashMap::default();
+    for &eid in interior_edge_slots.keys() {
+        let e = &mesh.edges[eid];
+        interior_vert_edges.entry(e.vertex_a).or_default().push(eid);
+        interior_vert_edges.entry(e.vertex_b).or_default().push(eid);
+    }
+
+    let mut seen_chords: HashSet<Vec<usize>> = HashSet::default();
+    let mut bnd_seeds: Vec<usize> = boundary_verts.iter().copied().collect();
+    bnd_seeds.sort_unstable();
+    for start_v in bnd_seeds {
+        let Some(outs) = interior_vert_edges.get(&start_v) else {
+            continue;
+        };
+        for &first_eid in outs {
+            let mut chord = vec![first_eid];
+            let e0 = &mesh.edges[first_eid];
+            let mut cur_v = if e0.vertex_a == start_v {
+                e0.vertex_b
+            } else {
+                e0.vertex_a
+            };
+            let mut cur_eid = first_eid;
+            let mut visited_edges: HashSet<usize> = [first_eid].into_iter().collect();
+            while !boundary_verts.contains(&cur_v) {
+                let Some(nxt_eid) = qg.opposite_edge(cur_v, cur_eid) else {
+                    break;
+                };
+                if !interior_edge_slots.contains_key(&nxt_eid) || !visited_edges.insert(nxt_eid) {
+                    break;
+                }
+                chord.push(nxt_eid);
+                let ne = &mesh.edges[nxt_eid];
+                cur_v = if ne.vertex_a == cur_v {
+                    ne.vertex_b
+                } else {
+                    ne.vertex_a
+                };
+                cur_eid = nxt_eid;
+            }
+            if !boundary_verts.contains(&cur_v) || chord.is_empty() {
+                continue;
+            }
+            let mut sig = chord.clone();
+            sig.sort_unstable();
+            if !seen_chords.insert(sig) {
+                continue;
+            }
+
+            let chord_set: HashSet<usize> = chord.into_iter().collect();
+            let mut seen_p = vec![false; total_polys];
+            let mut comp_a = Vec::new();
+            let mut q = VecDeque::new();
+            seen_p[0] = true;
+            q.push_back(0usize);
+            while let Some(u) = q.pop_front() {
+                comp_a.push(u);
+                for &(nbr, ref eids) in &poly_adj[u] {
+                    if !seen_p[nbr] && !eids.iter().any(|eid| chord_set.contains(eid)) {
+                        seen_p[nbr] = true;
+                        q.push_back(nbr);
+                    }
+                }
+            }
+            if comp_a.len() < total_polys {
+                let mut assign = vec![false; total_polys];
+                for s in comp_a {
+                    assign[s] = true;
+                }
+                eval_partition(assign, 0.0);
+            }
+        }
+    }
+
+    // (b) Guided axis-sweep quantile cuts.
+    let sweep_axes: Vec<[f64; 3]> = if directional {
+        vec![primary_axis]
+    } else {
+        vec![longest_axis, second_axis]
+    };
+    for axis in sweep_axes {
+        let mut order: Vec<usize> = (0..total_polys).collect();
+        order.sort_by(|&a, &b| {
+            dot3(centroids[a], axis)
+                .partial_cmp(&dot3(centroids[b], axis))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.cmp(&b))
+        });
+        let mut k_cands: Vec<usize> = Vec::new();
+        let k_main = ((total_polys as f64) * step_ratio)
+            .round()
+            .clamp(1.0, (total_polys - 1) as f64) as usize;
+        for delta in -2isize..=2isize {
+            let k = (k_main as isize + delta).clamp(1, (total_polys - 1) as isize) as usize;
+            k_cands.push(k);
+        }
+        if !directional && (step_ratio - 0.5).abs() > 0.04 {
+            let k_alt = ((total_polys as f64) * (1.0 - step_ratio))
+                .round()
+                .clamp(1.0, (total_polys - 1) as f64) as usize;
+            for delta in -1isize..=1isize {
+                let k = (k_alt as isize + delta).clamp(1, (total_polys - 1) as isize) as usize;
+                k_cands.push(k);
+            }
+        }
+        k_cands.sort_unstable();
+        k_cands.dedup();
+        for k in k_cands {
+            let mut assign = vec![false; total_polys];
+            for &s in &order[..k] {
+                assign[s] = true;
+            }
+            eval_partition(assign, 0.0);
+        }
+    }
+
+    // (c) Include distortion-guided Voronoi/organic candidate.
+    let dist_cand = if config.organic_mode {
+        quad_ctx.and_then(|(q_ref, sym)| {
+            split_distorted_chart_organic(mesh, chart, q_ref, sym, cut_costs, 1)
+        })
+    } else {
+        None
+    }
+    .or_else(|| split_distorted_chart(mesh, chart, cut_costs));
+    if let Some((da, _db)) = dist_cand {
+        let mut assign = vec![false; total_polys];
+        for &gf in &da {
+            if let Some(&slot) = poly_slots.get(&mesh.face_groups[gf]) {
+                assign[slot] = true;
+            }
+        }
+        let dist_bonus = if config.split_direction == 3 { -0.8 } else { 0.0 };
+        eval_partition(assign, dist_bonus);
+    }
+
+    let assign_a = best_assign?;
+    let mut part_a = Vec::new();
+    let mut part_b = Vec::new();
+    for (slot, members) in poly_members.iter().enumerate() {
+        if assign_a[slot] {
+            part_a.extend_from_slice(members);
+        } else {
+            part_b.extend_from_slice(members);
+        }
+    }
+    if part_a.is_empty() || part_b.is_empty() {
+        None
+    } else {
+        Some((part_a, part_b, best_turn_frac))
+    }
 }
 
 fn bisect_chart_by_longest_axis(

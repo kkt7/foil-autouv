@@ -22,6 +22,13 @@ SEAM_BIAS_MAP = {
     "FEWER_SEAMS": 2,
 }
 
+SPLIT_DIRECTION_MAP = {
+    "AUTO_LONGEST": 0,
+    "HORIZONTAL": 1,
+    "VERTICAL": 2,
+    "DISTORTION": 3,
+}
+
 
 class FoilResult(ctypes.Structure):
     _fields_ = [
@@ -41,6 +48,15 @@ class FoilSeamResult(ctypes.Structure):
     _fields_ = [
         ("edges_ptr", ctypes.POINTER(ctypes.c_uint32)),
         ("edges_len", ctypes.c_size_t),
+        ("status", ctypes.c_int32),
+    ]
+
+
+class FoilPartResult(ctypes.Structure):
+    _fields_ = [
+        ("parts_ptr", ctypes.POINTER(ctypes.c_uint32)),
+        ("parts_len", ctypes.c_size_t),
+        ("part_count", ctypes.c_uint32),
         ("status", ctypes.c_int32),
     ]
 
@@ -71,6 +87,13 @@ class FoilUnwrapConfig(ctypes.Structure):
         ("coaxial_tube_merge", ctypes.c_bool),
         ("max_merge_stretch", ctypes.c_float),
         ("force_split_to_target", ctypes.c_bool),
+        ("split_balance", ctypes.c_float),
+        ("split_ratio", ctypes.c_float),
+        ("split_direction", ctypes.c_uint8),
+        ("enable_hard_surface_segmentation", ctypes.c_bool),
+        ("edge_weight_pairs_ptr", ctypes.POINTER(ctypes.c_uint32)),
+        ("edge_weight_values_ptr", ctypes.POINTER(ctypes.c_float)),
+        ("edge_weight_count", ctypes.c_size_t),
     ]
 
 
@@ -173,6 +196,22 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
 
     lib.foil_free_seams.argtypes = [FoilSeamResult]
     lib.foil_free_seams.restype = None
+
+    lib.foil_segment_parts_with_config.argtypes = [
+        ctypes.POINTER(ctypes.c_float),   # positions_ptr
+        ctypes.c_size_t,                  # vertex_count
+        ctypes.POINTER(ctypes.c_uint32),  # faces_ptr
+        ctypes.c_size_t,                  # face_count
+        ctypes.POINTER(ctypes.c_uint32),  # forced_seams_ptr
+        ctypes.c_size_t,                  # forced_seam_count
+        ctypes.POINTER(ctypes.c_uint32),  # face_groups_ptr
+        ctypes.c_size_t,                  # face_group_count
+        ctypes.POINTER(FoilUnwrapConfig), # config_ptr
+    ]
+    lib.foil_segment_parts_with_config.restype = FoilPartResult
+
+    lib.foil_free_parts.argtypes = [FoilPartResult]
+    lib.foil_free_parts.restype = None
 
     lib.foil_pack_existing.argtypes = [
         ctypes.POINTER(ctypes.c_float),   # positions_ptr
@@ -302,6 +341,30 @@ def _seam_bias_to_u8(seam_bias: int | str) -> int:
     return max(0, min(2, int(seam_bias)))
 
 
+def _split_direction_to_u8(split_direction: int | str) -> int:
+    if isinstance(split_direction, str):
+        return SPLIT_DIRECTION_MAP.get(split_direction.upper(), 0)
+    return max(0, min(3, int(split_direction)))
+
+
+def _prepare_edge_weights(edge_weight_pairs=None, edge_weight_values=None):
+    if edge_weight_pairs is None or edge_weight_values is None or len(edge_weight_pairs) == 0:
+        return None, None, None, None, 0
+    pairs_arr = np.ascontiguousarray(edge_weight_pairs, dtype=np.uint32)
+    vals_arr = np.ascontiguousarray(edge_weight_values, dtype=np.float32).ravel()
+    if pairs_arr.ndim != 2 or pairs_arr.shape[1] != 2 or pairs_arr.shape[0] != vals_arr.shape[0]:
+        raise ValueError(
+            f"edge_weight_pairs {pairs_arr.shape} and edge_weight_values {vals_arr.shape} shape mismatch"
+        )
+    return (
+        pairs_arr,
+        vals_arr,
+        pairs_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+        vals_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        int(pairs_arr.shape[0]),
+    )
+
+
 def _build_ffi_config(
     margin_px: int = 4,
     resolution: int = 1024,
@@ -327,8 +390,15 @@ def _build_ffi_config(
     coaxial_tube_merge: bool = True,
     max_merge_stretch: float = 3.8,
     force_split_to_target: bool = False,
-) -> FoilUnwrapConfig:
-    return FoilUnwrapConfig(
+    split_balance: float = 0.85,
+    split_ratio: float = 0.50,
+    split_direction: int | str = "AUTO_LONGEST",
+    enable_hard_surface_segmentation: bool = True,
+    edge_weight_pairs=None,
+    edge_weight_values=None,
+) -> tuple[FoilUnwrapConfig, tuple]:
+    wp_arr, wv_arr, wp_ptr, wv_ptr, w_cnt = _prepare_edge_weights(edge_weight_pairs, edge_weight_values)
+    cfg = FoilUnwrapConfig(
         margin_px=max(0, int(margin_px)),
         resolution=max(64, int(resolution)),
         fast=bool(fast),
@@ -353,7 +423,15 @@ def _build_ffi_config(
         coaxial_tube_merge=bool(coaxial_tube_merge),
         max_merge_stretch=float(max_merge_stretch),
         force_split_to_target=bool(force_split_to_target),
+        split_balance=max(0.0, min(1.0, float(split_balance))),
+        split_ratio=max(0.1, min(0.9, float(split_ratio))),
+        split_direction=_split_direction_to_u8(split_direction),
+        enable_hard_surface_segmentation=bool(enable_hard_surface_segmentation),
+        edge_weight_pairs_ptr=wp_ptr,
+        edge_weight_values_ptr=wv_ptr,
+        edge_weight_count=w_cnt,
     )
+    return cfg, (wp_arr, wv_arr)
 
 
 def unwrap_with_stats(
@@ -385,6 +463,12 @@ def unwrap_with_stats(
     coaxial_tube_merge: bool = True,
     max_merge_stretch: float = 3.8,
     force_split_to_target: bool = False,
+    split_balance: float = 0.85,
+    split_ratio: float = 0.50,
+    split_direction: int | str = "AUTO_LONGEST",
+    enable_hard_surface_segmentation: bool = True,
+    edge_weight_pairs=None,
+    edge_weight_values=None,
 ) -> tuple[np.ndarray, dict]:
     """Unwrap a triangle mesh and return `(uvs[face_count, 3, 2], stats)`."""
     (
@@ -400,7 +484,7 @@ def unwrap_with_stats(
         group_count,
     ) = _prepare_mesh_buffers(positions, faces, forced_seams, face_groups)
 
-    cfg = _build_ffi_config(
+    cfg, _keepalive = _build_ffi_config(
         margin_px=margin_px,
         resolution=resolution,
         fast=fast,
@@ -425,6 +509,12 @@ def unwrap_with_stats(
         coaxial_tube_merge=coaxial_tube_merge,
         max_merge_stretch=max_merge_stretch,
         force_split_to_target=force_split_to_target,
+        split_balance=split_balance,
+        split_ratio=split_ratio,
+        split_direction=split_direction,
+        enable_hard_surface_segmentation=enable_hard_surface_segmentation,
+        edge_weight_pairs=edge_weight_pairs,
+        edge_weight_values=edge_weight_values,
     )
 
     lib = _get_lib()
@@ -475,6 +565,12 @@ def unwrap(
     coaxial_tube_merge: bool = True,
     max_merge_stretch: float = 3.8,
     force_split_to_target: bool = False,
+    split_balance: float = 0.85,
+    split_ratio: float = 0.50,
+    split_direction: int | str = "AUTO_LONGEST",
+    enable_hard_surface_segmentation: bool = True,
+    edge_weight_pairs=None,
+    edge_weight_values=None,
 ) -> np.ndarray:
     """Unwrap a triangle mesh and return an owned float32 array of shape (face_count, 3, 2)."""
     uvs, _ = unwrap_with_stats(
@@ -506,6 +602,12 @@ def unwrap(
         coaxial_tube_merge=coaxial_tube_merge,
         max_merge_stretch=max_merge_stretch,
         force_split_to_target=force_split_to_target,
+        split_balance=split_balance,
+        split_ratio=split_ratio,
+        split_direction=split_direction,
+        enable_hard_surface_segmentation=enable_hard_surface_segmentation,
+        edge_weight_pairs=edge_weight_pairs,
+        edge_weight_values=edge_weight_values,
     )
     return uvs
 
@@ -523,6 +625,9 @@ def preview_seams(
     bevel_cap_deg: float = 60.0,
     visibility_weight: float = 1.0,
     quad_loop_turn_penalty: float = 4.5,
+    enable_hard_surface_segmentation: bool = True,
+    edge_weight_pairs=None,
+    edge_weight_values=None,
 ) -> np.ndarray:
     """Predict UV seam vertex pairs `(S, 2)` via segmentation without flattening or packing."""
     (
@@ -538,7 +643,7 @@ def preview_seams(
         group_count,
     ) = _prepare_mesh_buffers(positions, faces, forced_seams, face_groups)
 
-    cfg = _build_ffi_config(
+    cfg, _keepalive = _build_ffi_config(
         fast=fast,
         symmetry_x=symmetry_x,
         organic_mode=organic_mode,
@@ -547,6 +652,9 @@ def preview_seams(
         bevel_cap_deg=bevel_cap_deg,
         visibility_weight=visibility_weight,
         quad_loop_turn_penalty=quad_loop_turn_penalty,
+        enable_hard_surface_segmentation=enable_hard_surface_segmentation,
+        edge_weight_pairs=edge_weight_pairs,
+        edge_weight_values=edge_weight_values,
     )
 
     lib = _get_lib()
@@ -579,6 +687,80 @@ def preview_seams(
         ).copy()
     finally:
         lib.foil_free_seams(result)
+
+
+def segment_hard_surface_parts(
+    positions,
+    faces,
+    forced_seams=None,
+    face_groups=None,
+    fast: bool = False,
+    symmetry_x: bool = False,
+    use_quad_loops: bool = True,
+    hard_crease_deg: float = 45.0,
+    bevel_cap_deg: float = 60.0,
+    visibility_weight: float = 1.0,
+    quad_loop_turn_penalty: float = 4.5,
+    edge_weight_pairs=None,
+    edge_weight_values=None,
+) -> tuple[np.ndarray, int]:
+    """Run hard-surface segmentation only and return `(part_ids_u32[face_count], part_count)`."""
+    (
+        pos_arr,
+        face_arr,
+        vertex_count,
+        face_count,
+        _seams_arr,
+        seams_ptr,
+        seam_count,
+        _groups_arr,
+        groups_ptr,
+        group_count,
+    ) = _prepare_mesh_buffers(positions, faces, forced_seams, face_groups)
+
+    cfg, _keepalive = _build_ffi_config(
+        fast=fast,
+        symmetry_x=symmetry_x,
+        organic_mode=False,
+        use_quad_loops=use_quad_loops,
+        hard_crease_deg=hard_crease_deg,
+        bevel_cap_deg=bevel_cap_deg,
+        visibility_weight=visibility_weight,
+        quad_loop_turn_penalty=quad_loop_turn_penalty,
+        enable_hard_surface_segmentation=True,
+        edge_weight_pairs=edge_weight_pairs,
+        edge_weight_values=edge_weight_values,
+    )
+
+    lib = _get_lib()
+    result = lib.foil_segment_parts_with_config(
+        pos_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        vertex_count,
+        face_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+        face_count,
+        seams_ptr,
+        seam_count,
+        groups_ptr,
+        group_count,
+        ctypes.byref(cfg),
+    )
+
+    try:
+        if result.status == FOIL_STATUS_INVALID_INPUT:
+            raise RuntimeError("Foil rejected mesh input as invalid")
+        if result.status == FOIL_STATUS_UNWRAP_ERROR:
+            raise RuntimeError("Foil failed during hard-surface part segmentation")
+        if result.status == FOIL_STATUS_PANIC:
+            raise RuntimeError("Foil encountered an unexpected internal panic")
+        if result.status != FOIL_STATUS_OK:
+            raise RuntimeError(f"Foil returned unknown status code {result.status}")
+
+        if not result.parts_ptr or result.parts_len == 0:
+            return np.zeros((0,), dtype=np.uint32), 0
+        arr = np.ctypeslib.as_array(result.parts_ptr, shape=(result.parts_len,)).copy()
+        return arr, int(result.part_count)
+    finally:
+        lib.foil_free_parts(result)
 
 
 def pack_existing(

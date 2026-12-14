@@ -1556,13 +1556,28 @@ fn select_anatomical_joint_loops(
             }
         }
 
+        if loop_edges.iter().any(|&eid| mesh.edges[eid].seam_cost_mult >= 20.0) {
+            continue;
+        }
+        let mult_mean = loop_edges
+            .iter()
+            .map(|&eid| mesh.edges[eid].seam_cost_mult)
+            .sum::<f64>()
+            / (loop_edges.len().max(1) as f64);
+        let seam_pref_boost = if mult_mean < 0.99 {
+            (1.0 / mult_mean.max(0.15)).min(6.0)
+        } else {
+            1.0 / mult_mean.max(1.0)
+        };
+
         let area_frac = (small_area / total_mesh_area).clamp(0.005, 0.40);
         let area_weight = area_frac.powf(0.42);
         let score = (0.35 + 1.45 * sdf_jump + 1.25 * sdf_pinch + 0.85 * concavity + 0.45 * occlusion)
             * (0.45 + 0.55 * planarity)
             * (0.40 + 0.60 * loop_purity)
             * compactness.min(1.5).sqrt()
-            * area_weight;
+            * area_weight
+            * seam_pref_boost;
 
         if is_natural {
             nat_stack_entries.push((canon_sig.clone(), small_polys.len(), small_area, is_self_sym));
