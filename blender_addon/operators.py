@@ -200,6 +200,8 @@ def _record_stats(context: bpy.types.Context, islands: int, cov_avg: float, udim
 
 
 def _expand_selection_to_uv_islands(bm: bmesh.types.BMesh, uv_layer: bmesh.types.BMLayerItem) -> list[bmesh.types.BMFace]:
+    bm.faces.ensure_lookup_table()
+    bm.faces.index_update()
     selected_seeds = [f for f in bm.faces if f.select]
     if not selected_seeds:
         return []
@@ -967,106 +969,60 @@ class AUTOUV_OT_merge_islands(bpy.types.Operator):
         return obj is not None and obj.type == "MESH"
 
     def execute(self, context: bpy.types.Context) -> set[str]:
+        from . import island_picker
+
         obj = context.active_object
         if obj.mode != "EDIT":
             bpy.ops.object.mode_set(mode="EDIT")
 
         bm = bmesh.from_edit_mesh(obj.data)
+        bm.verts.ensure_lookup_table()
+        bm.edges.ensure_lookup_table()
+        bm.faces.ensure_lookup_table()
+        bm.verts.index_update()
+        bm.edges.index_update()
+        bm.faces.index_update()
         uv_layer = bm.loops.layers.uv.active or bm.loops.layers.uv.verify()
-        sel_faces = [f for f in bm.faces if f.select]
-        if not sel_faces:
-            self.report({"WARNING"}, "Select faces across two or more islands to merge")
+
+        islands, face_to_island = island_picker._compute_bm_uv_islands(bm, uv_layer)
+
+        sel_mode = tuple(context.tool_settings.mesh_select_mode)
+        sel_faces = {f.index for f in bm.faces if f.select}
+        if sel_mode == (False, True, False):
+            seed_faces = {f.index for e in bm.edges if e.select for f in e.link_faces}
+        elif sel_faces:
+            seed_faces = sel_faces
+        else:
+            seed_faces = {f.index for e in bm.edges if e.select for f in e.link_faces}
+            if not seed_faces:
+                seed_faces = {f.index for v in bm.verts if v.select for f in v.link_faces}
+
+        picked_island_ids = {face_to_island[fi] for fi in seed_faces if fi in face_to_island}
+        if len(picked_island_ids) < 2:
+            self.report({"WARNING"}, "Select faces or seams across 2+ UV islands")
             return {"CANCELLED"}
 
-        # Expand selection to full UV islands and find the largest picked island's bbox center.
-        sel_faces = _expand_selection_to_uv_islands(bm, uv_layer)
-        sel_set = {f.index for f in sel_faces}
-
-        anchor_center = None
-        largest_area = -1.0
-        vis_sel: set[int] = set()
-        for f in sel_faces:
-            if f.index in vis_sel:
-                continue
-            comp = []
-            q = deque([f])
-            vis_sel.add(f.index)
-            while q:
-                cur = q.popleft()
-                comp.append(cur)
-                for e in cur.edges:
-                    if len(e.link_faces) != 2:
-                        continue
-                    nxt = e.link_faces[0] if e.link_faces[1] == cur else e.link_faces[1]
-                    if nxt.index not in sel_set or nxt.index in vis_sel:
-                        continue
-                    l0, l1 = e.link_loops[0], e.link_loops[1]
-                    ua = {l0.vert: l0[uv_layer].uv, l0.link_loop_next.vert: l0.link_loop_next[uv_layer].uv}
-                    ub = {l1.vert: l1[uv_layer].uv, l1.link_loop_next.vert: l1.link_loop_next[uv_layer].uv}
-                    v0, v1 = e.verts[0], e.verts[1]
-                    if v0 in ua and v0 in ub and v1 in ua and v1 in ub:
-                        if (ua[v0] - ub[v0]).length <= _ISLAND_UV_EPS and (ua[v1] - ub[v1]).length <= _ISLAND_UV_EPS:
-                            vis_sel.add(nxt.index)
-                            q.append(nxt)
-            area_c = 0.0
-            min_u, min_v = float("inf"), float("inf")
-            max_u, max_v = float("-inf"), float("-inf")
-            for cf in comp:
-                loops = cf.loops
-                if len(loops) >= 3:
-                    u0 = loops[0][uv_layer].uv
-                    for k in range(1, len(loops) - 1):
-                        u1 = loops[k][uv_layer].uv
-                        u2 = loops[k + 1][uv_layer].uv
-                        area_c += 0.5 * abs((u1.x - u0.x) * (u2.y - u0.y) - (u2.x - u0.x) * (u1.y - u0.y))
-                for lp in loops:
-                    uv = lp[uv_layer].uv
-                    min_u, min_v = min(min_u, uv.x), min(min_v, uv.y)
-                    max_u, max_v = max(max_u, uv.x), max(max_v, uv.y)
-            if area_c > largest_area and min_u <= max_u:
-                largest_area = area_c
-                anchor_center = (0.5 * (min_u + max_u), 0.5 * (min_v + max_v))
-
-        # Clear shared seams inside selection so the solver can stitch them together.
+        shares_edge = False
         for e in bm.edges:
-            if len(e.link_faces) == 2 and all(f.index in sel_set for f in e.link_faces):
-                e.seam = False
-
-        loop_tris = bm.calc_loop_triangles()
-        extracted = _extract_bmesh_tris(bm, loop_tris, respect_seams=True, selected_only=True)
-        if extracted is None:
+            if len(e.link_faces) == 2:
+                i0 = face_to_island.get(e.link_faces[0].index, -1)
+                i1 = face_to_island.get(e.link_faces[1].index, -1)
+                if i0 in picked_island_ids and i1 in picked_island_ids and i0 != i1:
+                    shares_edge = True
+                    break
+        if not shares_edge:
+            self.report({"WARNING"}, "Selected UV islands do not share an edge")
             return {"CANCELLED"}
-        tris, pos, faces, groups, forced_seams = extracted
 
+        picked_faces = {fi for iid in picked_island_ids for fi in islands[iid]}
         settings = getattr(context.scene, "autouv_settings", None)
-        uvs, stats = foil_bridge.unwrap_with_stats(
-            positions=pos,
-            faces=faces,
-            forced_seams=forced_seams,
-            face_groups=groups,
-            margin_px=int(settings.margin_px) if settings else 4,
-            resolution=int(settings.resolution) if settings else 1024,
-            fast=bool(settings.fast_mode) if settings else False,
-            straighten_strips=bool(settings.straighten_strips) if settings else True,
-            axis_align_rects=bool(settings.axis_align_rects) if settings else True,
-            straighten_tolerance=float(settings.straighten_tolerance) if settings else 3.5,
-            symmetry_x=False,
-            udim_tiles=1,
-            min_island_faces=0,
-            target_islands=1,
-            join_islands=1.0,
-            seam_bias="FEWER_SEAMS",
-            orient_uvs=bool(settings.orient_uvs) if settings else False,
-            stack_repeats=False,
-            use_quad_loops=bool(settings.use_quad_loops) if settings else True,
-            **advanced_solver_kwargs(settings),
-        )
+        stats = island_picker.join_uv_islands_on_mesh(obj, picked_faces, settings=settings)
 
-        fitted = fit_uvs_preserve_texel_density(uvs, tris, uv_layer, anchor_center=anchor_center)
-        _write_uvs(tris, fitted, uv_layer)
-        _mark_uv_seams(bm, uv_layer, selected_only=True)
-        bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
-        self.report({"INFO"}, f"Merged selection into {stats['chart_count']} island(s)")
+        self.report(
+            {"INFO"},
+            f"Merged {len(picked_island_ids)} islands into {stats['chart_count']} "
+            f"({stats['islands_before']} -> {stats['islands_after']} total)",
+        )
         return {"FINISHED"}
 
 

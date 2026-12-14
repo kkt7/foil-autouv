@@ -13,6 +13,7 @@ from bpy_extras import view3d_utils
 import gpu
 from gpu_extras.batch import batch_for_shader
 from mathutils import Matrix, Vector
+from mathutils.bvhtree import BVHTree
 from mathutils.geometry import intersect_line_plane
 import numpy as np
 
@@ -328,6 +329,37 @@ def write_uv_nodes_to_mesh(mesh: bpy.types.Mesh, graph: UVGraph) -> None:
     mesh.update()
 
 
+def write_uv_nodes_to_object(obj: bpy.types.Object, graph: UVGraph) -> None:
+    """Write node UV array live in Edit Mode via `bmesh.from_edit_mesh`, or via mesh in Object Mode."""
+    mesh = obj.data
+    if obj.mode == "EDIT":
+        bm = bmesh.from_edit_mesh(mesh)
+        uv_layer = bm.loops.layers.uv.active
+        if uv_layer is None:
+            return
+        l2n = graph.loop_to_node
+        uvs = graph.uvs_np
+        li = 0
+        n_l2n = len(l2n)
+        for f in bm.faces:
+            for lp in f.loops:
+                if li >= n_l2n:
+                    break
+                nid = int(l2n[li])
+                lp[uv_layer].uv = (float(uvs[nid, 0]), float(uvs[nid, 1]))
+                li += 1
+        bmesh.update_edit_mesh(mesh, loop_triangles=False, destructive=False)
+    else:
+        write_uv_nodes_to_mesh(mesh, graph)
+
+
+def _commit_uv_graph(target, graph: UVGraph) -> None:
+    if isinstance(target, bpy.types.Object):
+        write_uv_nodes_to_object(target, graph)
+    elif target is not None:
+        write_uv_nodes_to_mesh(target, graph)
+
+
 # ---------------------------------------------------------------------------
 # 3D UV Sculpt Brushes (Headless-Testable Math + Modal Operator)
 # ---------------------------------------------------------------------------
@@ -433,6 +465,59 @@ def _select_active_brush_nodes(
     return indices, falloff
 
 
+def prepare_uv_grab_cache(
+    graph: UVGraph,
+    hit_pos_local,
+    hit_poly_idx: int,
+    radius_3d: float,
+    strength: float,
+    pin_borders: bool = True,
+) -> Optional[dict]:
+    """Cache tangent-plane Jacobian, affected UV nodes, weights, and initial UVs once at stroke start."""
+    if len(graph.nodes) == 0 or not (0 <= hit_poly_idx < len(graph.poly_nodes)):
+        return None
+    jac_info = _poly_uv_jacobian(graph, hit_poly_idx)
+    if jac_info is None:
+        return None
+    t1, t2, jac = jac_info
+    hit_p = np.asarray(hit_pos_local, dtype=np.float32).copy()
+    hit_island = int(graph.poly_island[hit_poly_idx])
+    indices, falloff = _select_active_brush_nodes(graph, hit_p, hit_island, radius_3d, pin_borders)
+    if len(indices) == 0:
+        return None
+    weights = (falloff * float(np.clip(strength, 0.01, 1.0)))[:, None]
+    initial_uvs = graph.uvs_np[indices].copy()
+    return {
+        "t1": t1,
+        "t2": t2,
+        "jac": jac,
+        "indices": indices,
+        "weights": weights,
+        "initial_uvs": initial_uvs,
+        "start_pos_local": hit_p,
+    }
+
+
+def apply_uv_grab_from_cache(
+    target,
+    graph: UVGraph,
+    cache: dict,
+    total_delta_3d_local,
+    commit: bool = True,
+) -> int:
+    """Apply cumulative tangent-plane delta directly from cached initial UVs without re-raycasting."""
+    d3 = np.asarray(total_delta_3d_local, dtype=np.float64)
+    dt = np.array([float(np.dot(d3, cache["t1"])), float(np.dot(d3, cache["t2"]))], dtype=np.float64)
+    delta_uv = (cache["jac"] @ dt).astype(np.float32)
+    if not np.isfinite(delta_uv).all():
+        return 0
+    indices = cache["indices"]
+    graph.uvs_np[indices] = cache["initial_uvs"] - cache["weights"] * delta_uv[None, :]
+    if commit:
+        _commit_uv_graph(target, graph)
+    return int(len(indices))
+
+
 def apply_uv_grab_stroke(
     mesh: bpy.types.Mesh,
     hit_pos_local,
@@ -444,34 +529,15 @@ def apply_uv_grab_stroke(
     pin_borders: bool = True,
     graph: Optional[UVGraph] = None,
     commit: bool = True,
+    obj: Optional[bpy.types.Object] = None,
 ) -> int:
     """Slide UVs smoothly across the hit island using the hit polygon's 3D-to-UV Jacobian."""
     g = graph if graph is not None else build_uv_node_graph(mesh)
-    if len(g.nodes) == 0 or not (0 <= hit_poly_idx < len(g.poly_nodes)):
+    cache = prepare_uv_grab_cache(g, hit_pos_local, hit_poly_idx, radius_3d, strength, pin_borders)
+    if cache is None:
         return 0
-
-    jac_info = _poly_uv_jacobian(g, hit_poly_idx)
-    if jac_info is None:
-        return 0
-    t1, t2, jac = jac_info
-
-    d3 = np.asarray(delta_3d_local, dtype=np.float64)
-    dt = np.array([float(np.dot(d3, t1)), float(np.dot(d3, t2))], dtype=np.float64)
-    delta_uv = (jac @ dt).astype(np.float32)
-    if not np.isfinite(delta_uv).all() or float(np.linalg.norm(delta_uv)) < 1e-8:
-        return 0
-
-    hit_p = np.asarray(hit_pos_local, dtype=np.float32)
-    hit_island = int(g.poly_island[hit_poly_idx])
-    indices, falloff = _select_active_brush_nodes(g, hit_p, hit_island, radius_3d, pin_borders)
-    if len(indices) == 0:
-        return 0
-
-    weights = (falloff * float(np.clip(strength, 0.01, 1.0)))[:, None]
-    g.uvs_np[indices] = g.uvs_np[indices] - weights * delta_uv[None, :]
-    if commit:
-        write_uv_nodes_to_mesh(mesh, g)
-    return int(len(indices))
+    target = obj if obj is not None else mesh
+    return apply_uv_grab_from_cache(target, g, cache, delta_3d_local, commit=commit)
 
 
 def apply_uv_relax_stroke(
@@ -484,6 +550,7 @@ def apply_uv_relax_stroke(
     iterations: int = 3,
     graph: Optional[UVGraph] = None,
     commit: bool = True,
+    obj: Optional[bpy.types.Object] = None,
 ) -> int:
     """Iteratively relax UVs toward edge-length weighted neighbors inside the brush radius."""
     g = graph if graph is not None else build_uv_node_graph(mesh)
@@ -525,7 +592,7 @@ def apply_uv_relax_stroke(
                 g.uvs_np[nid] = (1.0 - w_eff) * snapshot[nid] + w_eff * target
 
     if commit:
-        write_uv_nodes_to_mesh(mesh, g)
+        _commit_uv_graph(obj if obj is not None else mesh, g)
     return int(len(indices))
 
 
@@ -539,8 +606,9 @@ def apply_uv_pinch_stroke(
     invert: bool = False,
     graph: Optional[UVGraph] = None,
     commit: bool = True,
+    obj: Optional[bpy.types.Object] = None,
 ) -> int:
-    """Gently pull UVs toward (or push away from) the hit point UV with clamped per-dab step."""
+    """Pinch texture inward on 3D surface (push UVs away from `hit_uv`), or Expand outward when `invert=True`."""
     g = graph if graph is not None else build_uv_node_graph(mesh)
     if len(g.nodes) == 0 or not (0 <= hit_poly_idx < len(g.poly_nodes)):
         return 0
@@ -549,28 +617,23 @@ def apply_uv_pinch_stroke(
     hit_uv = _hit_poly_barycentric_uv(g, hit_poly_idx, hit_p)
     hit_island = int(g.poly_island[hit_poly_idx])
 
-    diffs = g.positions_np - hit_p[None, :]
-    dists = np.linalg.norm(diffs, axis=1)
-    mask = (g.islands_np == hit_island) & (dists <= float(max(radius_3d, 1e-6)))
-    if pin_borders:
-        mask &= ~g.is_border_np
-    indices = np.nonzero(mask)[0]
+    indices, smooth_falloff = _select_active_brush_nodes(g, hit_p, hit_island, radius_3d, pin_borders)
     if len(indices) == 0:
         return 0
 
-    t = np.clip(1.0 - dists[indices] / float(max(radius_3d, 1e-6)), 0.0, 1.0)
-    cubic_falloff = (t * t * t).astype(np.float32)
     s_clamped = float(np.clip(strength, 0.01, 1.0))
-    sign = -0.07 if invert else 0.07
-    weights = (cubic_falloff * s_clamped * sign)[:, None]
+    # UV-to-3D inversion: pushing UVs away from hit_uv shrinks sampled texture inward (Pinch);
+    # pulling UVs toward hit_uv stretches sampled texture outward (Expand).
+    dir_uv = (hit_uv[None, :] - g.uvs_np[indices]) if invert else (g.uvs_np[indices] - hit_uv[None, :])
+    weights = (smooth_falloff * s_clamped * 0.065)[:, None]
+    delta = weights * dir_uv
 
-    delta = weights * (hit_uv[None, :] - g.uvs_np[indices])
-    max_step = 0.025 * s_clamped
+    max_step = 0.015 * s_clamped
     norms = np.linalg.norm(delta, axis=1, keepdims=True)
     clamp_scale = np.minimum(1.0, max_step / np.maximum(norms, 1e-8)).astype(np.float32)
     g.uvs_np[indices] = g.uvs_np[indices] + delta * clamp_scale
     if commit:
-        write_uv_nodes_to_mesh(mesh, g)
+        _commit_uv_graph(obj if obj is not None else mesh, g)
     return int(len(indices))
 
 
@@ -584,8 +647,9 @@ def apply_uv_expand_stroke(
     invert: bool = False,
     graph: Optional[UVGraph] = None,
     commit: bool = True,
+    obj: Optional[bpy.types.Object] = None,
 ) -> int:
-    """Gently push UVs outward from (or pinch when `invert=True`) the hit point UV."""
+    """Expand texture outward from brush center (or Pinch when `invert=True`)."""
     return apply_uv_pinch_stroke(
         mesh=mesh,
         hit_pos_local=hit_pos_local,
@@ -596,27 +660,25 @@ def apply_uv_expand_stroke(
         invert=(not invert),
         graph=graph,
         commit=commit,
+        obj=obj,
     )
 
 
 # ---------------------------------------------------------------------------
-# Sculpt Modal State, Anchored Radius/Strength Adjust & GPU Overlay
+# Sculpt Modal State, Smooth Delta Radius/Strength Adjust & GPU Overlay
 # ---------------------------------------------------------------------------
 
 def compute_anchored_brush_adjust(
     mode: str,
-    anchor: tuple[float, float],
+    start_mouse: tuple[float, float],
     mouse: tuple[float, float],
-    cur_radius: float,
     orig_val: float,
 ) -> float:
-    """Compute adjusted brush Radius (`15..300`) or Strength (`0.05..1.0`) from distance to anchored center."""
-    dist = math.hypot(float(mouse[0]) - float(anchor[0]), float(mouse[1]) - float(anchor[1]))
-    if dist < 3.0:
-        return float(orig_val)
+    """Adjust brush Radius (`15..300`) or Strength (`0.01..1.0`) smoothly as horizontal delta from current value."""
+    delta_px = float(mouse[0]) - float(start_mouse[0])
     if str(mode).upper() == "RADIUS":
-        return max(15.0, min(300.0, dist))
-    return max(0.05, min(1.0, dist / max(float(cur_radius), 30.0)))
+        return max(15.0, min(300.0, float(orig_val) + delta_px))
+    return max(0.01, min(1.0, float(orig_val) + delta_px * 0.003))
 
 
 _SCULPT_STATE: dict = {
@@ -629,6 +691,7 @@ _SCULPT_STATE: dict = {
     "inside_window": False,
     "draw_handle": None,
     "adjust_mode": None,  # None | "RADIUS" | "STRENGTH"
+    "adjust_start_mouse": (0.0, 0.0),
     "adjust_orig_val": 0.0,
 }
 
@@ -854,8 +917,6 @@ class AUTOUV_OT_viewport_sculpt(bpy.types.Operator):
             _UV_EDIT_OBJ_NAME = obj.name
             _UV_EDIT_PREV_MODE = obj.mode
             _install_uv_edit_keymaps()
-        if self._prev_mode != "OBJECT":
-            bpy.ops.object.mode_set(mode="OBJECT")
 
         if not obj.data.uv_layers:
             bpy.ops.uv.autouv_unwrap()
@@ -868,13 +929,17 @@ class AUTOUV_OT_viewport_sculpt(bpy.types.Operator):
             checker._set_view3d_material_shading(context)
         _UV_EDIT_ACTIVE = True
 
-        self._graph = build_uv_node_graph(obj.data)
+        if obj.mode != "EDIT":
+            bpy.ops.object.mode_set(mode="EDIT")
+
+        bm = bmesh.from_edit_mesh(obj.data)
+        uv_layer = bm.loops.layers.uv.active or bm.loops.layers.uv.verify()
+        self._graph = _build_node_graph_from_bm(bm, uv_layer)
+        self._bvh = BVHTree.FromBMesh(bm)
         self._stroking = False
         self._grab_plane_pt = None
         self._grab_plane_n = None
-        self._grab_last_local = None
-        self._grab_radius_3d = 0.25
-        self._grab_poly = -1
+        self._grab_cache = None
 
         _SCULPT_STATE["active"] = True
         _SCULPT_STATE["stop"] = False
@@ -890,16 +955,24 @@ class AUTOUV_OT_viewport_sculpt(bpy.types.Operator):
         self.report({"INFO"}, "3D UV Sculpt active: Drag to sculpt, F radius, Shift+F strength, 1-4 brush, Esc exit")
         return {"RUNNING_MODAL"}
 
+    def _raycast_object(self, obj: bpy.types.Object, win_region, rv3d, rx: float, ry: float):
+        ray_o = view3d_utils.region_2d_to_origin_3d(win_region, rv3d, (rx, ry))
+        ray_d = view3d_utils.region_2d_to_vector_3d(win_region, rv3d, (rx, ry))
+        inv_mw = obj.matrix_world.inverted()
+        o_loc = inv_mw @ ray_o
+        d_loc = (inv_mw.to_3x3() @ ray_d).normalized()
+        if self._bvh is not None:
+            loc, norm, poly_idx, _dist = self._bvh.ray_cast(o_loc, d_loc)
+            if poly_idx is not None:
+                return True, loc, norm, int(poly_idx)
+            return False, None, None, -1
+        return obj.ray_cast(o_loc, d_loc)
+
     def _apply_point_brush(self, context: bpy.types.Context, obj: bpy.types.Object, win_region, rx: float, ry: float, invert: bool) -> None:
         settings = getattr(context.scene, "autouv_settings", None)
         if settings is None or context.region_data is None:
             return
-        ray_o = view3d_utils.region_2d_to_origin_3d(win_region, context.region_data, (rx, ry))
-        ray_d = view3d_utils.region_2d_to_vector_3d(win_region, context.region_data, (rx, ry))
-        inv_mw = obj.matrix_world.inverted()
-        o_loc = inv_mw @ ray_o
-        d_loc = (inv_mw.to_3x3() @ ray_d).normalized()
-        hit, loc, _norm, poly_idx = obj.ray_cast(o_loc, d_loc)
+        hit, loc, _norm, poly_idx = self._raycast_object(obj, win_region, context.region_data, rx, ry)
         if not hit:
             return
         hit_p = np.array((loc.x, loc.y, loc.z), dtype=np.float32)
@@ -915,6 +988,7 @@ class AUTOUV_OT_viewport_sculpt(bpy.types.Operator):
                 iterations=2,
                 graph=self._graph,
                 commit=True,
+                obj=obj,
             )
         elif settings.uv_brush_type == "PINCH":
             apply_uv_pinch_stroke(
@@ -927,6 +1001,7 @@ class AUTOUV_OT_viewport_sculpt(bpy.types.Operator):
                 invert=invert,
                 graph=self._graph,
                 commit=True,
+                obj=obj,
             )
         elif settings.uv_brush_type == "EXPAND":
             apply_uv_expand_stroke(
@@ -939,6 +1014,7 @@ class AUTOUV_OT_viewport_sculpt(bpy.types.Operator):
                 invert=invert,
                 graph=self._graph,
                 commit=True,
+                obj=obj,
             )
 
     def modal(self, context: bpy.types.Context, event: bpy.types.Event) -> set[str]:
@@ -954,8 +1030,7 @@ class AUTOUV_OT_viewport_sculpt(bpy.types.Operator):
         settings = getattr(context.scene, "autouv_settings", None)
         area = context.area
 
-        # Anchored Radius (F) or Strength (Shift+F) adjust runs even if cursor nears chrome,
-        # keeping the brush circle locked at `_SCULPT_STATE["anchor"]` until LMB confirm or Esc/RMB cancel.
+        # Smooth delta Radius (F) or Strength (Shift+F) adjust; circle stays frozen at anchor until LMB confirm.
         if _SCULPT_STATE["adjust_mode"] is not None:
             _SCULPT_STATE["mouse_live"] = (float(event.mouse_x), float(event.mouse_y))
             if event.type in {"ESC", "RIGHTMOUSE"} and event.value == "PRESS":
@@ -977,9 +1052,8 @@ class AUTOUV_OT_viewport_sculpt(bpy.types.Operator):
             if event.type == "MOUSEMOVE" and settings is not None:
                 new_val = compute_anchored_brush_adjust(
                     _SCULPT_STATE["adjust_mode"],
-                    _SCULPT_STATE["anchor"],
+                    _SCULPT_STATE["adjust_start_mouse"],
                     (float(event.mouse_x), float(event.mouse_y)),
-                    float(settings.uv_brush_radius),
                     float(_SCULPT_STATE["adjust_orig_val"]),
                 )
                 if _SCULPT_STATE["adjust_mode"] == "RADIUS":
@@ -1037,8 +1111,10 @@ class AUTOUV_OT_viewport_sculpt(bpy.types.Operator):
                 area.tag_redraw()
                 return {"RUNNING_MODAL"}
             if event.type == "F":
-                _SCULPT_STATE["anchor"] = (float(event.mouse_x), float(event.mouse_y))
-                _SCULPT_STATE["mouse_live"] = _SCULPT_STATE["anchor"]
+                pos = (float(event.mouse_x), float(event.mouse_y))
+                _SCULPT_STATE["anchor"] = pos
+                _SCULPT_STATE["adjust_start_mouse"] = pos
+                _SCULPT_STATE["mouse_live"] = pos
                 if event.shift:
                     _SCULPT_STATE["adjust_mode"] = "STRENGTH"
                     _SCULPT_STATE["adjust_orig_val"] = float(settings.uv_brush_strength)
@@ -1050,23 +1126,28 @@ class AUTOUV_OT_viewport_sculpt(bpy.types.Operator):
 
         if event.type == "LEFTMOUSE" and event.value == "PRESS" and settings is not None:
             self._stroking = True
+            self._grab_cache = None
             if settings.uv_brush_type == "GRAB":
-                ray_o = view3d_utils.region_2d_to_origin_3d(win_region, context.region_data, (rx, ry))
-                ray_d = view3d_utils.region_2d_to_vector_3d(win_region, context.region_data, (rx, ry))
-                inv_mw = obj.matrix_world.inverted()
-                hit, loc, norm, poly_idx = obj.ray_cast(inv_mw @ ray_o, (inv_mw.to_3x3() @ ray_d).normalized())
+                hit, loc, norm, poly_idx = self._raycast_object(obj, win_region, context.region_data, rx, ry)
                 if hit:
                     hit_w = obj.matrix_world @ loc
                     norm_w = (obj.matrix_world.to_3x3().inverted().transposed() @ norm).normalized()
-                    self._grab_plane_pt = hit_w
-                    self._grab_plane_n = norm_w
-                    self._grab_last_local = np.array((loc.x, loc.y, loc.z), dtype=np.float32)
-                    self._grab_poly = poly_idx
-                    self._grab_radius_3d = _pixel_radius_to_local_3d(
-                        win_region, context.region_data, obj, self._grab_last_local, settings.uv_brush_radius
+                    hit_p = np.array((loc.x, loc.y, loc.z), dtype=np.float32)
+                    rad_3d = _pixel_radius_to_local_3d(
+                        win_region, context.region_data, obj, hit_p, settings.uv_brush_radius
                     )
-                else:
-                    self._grab_poly = -1
+                    cache = prepare_uv_grab_cache(
+                        self._graph,
+                        hit_p,
+                        poly_idx,
+                        rad_3d,
+                        settings.uv_brush_strength,
+                        pin_borders=settings.uv_brush_pin_borders,
+                    )
+                    if cache is not None:
+                        self._grab_plane_pt = hit_w
+                        self._grab_plane_n = norm_w
+                        self._grab_cache = cache
             else:
                 self._apply_point_brush(context, obj, win_region, rx, ry, bool(event.ctrl))
             area.tag_redraw()
@@ -1075,7 +1156,9 @@ class AUTOUV_OT_viewport_sculpt(bpy.types.Operator):
         if event.type == "LEFTMOUSE" and event.value == "RELEASE":
             if self._stroking:
                 self._stroking = False
-                self._grab_poly = -1
+                self._grab_cache = None
+                self._grab_plane_pt = None
+                self._grab_plane_n = None
                 try:
                     bpy.ops.ed.undo_push(message="AutoUV 3D Sculpt Stroke")
                 except Exception:
@@ -1085,27 +1168,16 @@ class AUTOUV_OT_viewport_sculpt(bpy.types.Operator):
 
         if event.type == "MOUSEMOVE":
             if self._stroking and settings is not None:
-                if settings.uv_brush_type == "GRAB" and self._grab_poly >= 0 and self._grab_plane_pt is not None:
-                    ray_o = view3d_utils.region_2d_to_origin_3d(win_region, context.region_data, (rx, ry))
-                    ray_d = view3d_utils.region_2d_to_vector_3d(win_region, context.region_data, (rx, ry))
-                    isect = intersect_line_plane(ray_o, ray_o + ray_d, self._grab_plane_pt, self._grab_plane_n)
-                    if isect is not None:
-                        cur_loc_v = obj.matrix_world.inverted() @ isect
-                        cur_loc = np.array((cur_loc_v.x, cur_loc_v.y, cur_loc_v.z), dtype=np.float32)
-                        delta = cur_loc - self._grab_last_local
-                        apply_uv_grab_stroke(
-                            obj.data,
-                            self._grab_last_local,
-                            np.array((0.0, 0.0, 1.0), dtype=np.float32),
-                            self._grab_poly,
-                            delta,
-                            self._grab_radius_3d,
-                            settings.uv_brush_strength,
-                            pin_borders=settings.uv_brush_pin_borders,
-                            graph=self._graph,
-                            commit=True,
-                        )
-                        self._grab_last_local = cur_loc
+                if settings.uv_brush_type == "GRAB":
+                    if self._grab_cache is not None and self._grab_plane_pt is not None:
+                        ray_o = view3d_utils.region_2d_to_origin_3d(win_region, context.region_data, (rx, ry))
+                        ray_d = view3d_utils.region_2d_to_vector_3d(win_region, context.region_data, (rx, ry))
+                        isect = intersect_line_plane(ray_o, ray_o + ray_d, self._grab_plane_pt, self._grab_plane_n)
+                        if isect is not None:
+                            cur_loc_v = obj.matrix_world.inverted() @ isect
+                            cur_loc = np.array((cur_loc_v.x, cur_loc_v.y, cur_loc_v.z), dtype=np.float32)
+                            total_delta = cur_loc - self._grab_cache["start_pos_local"]
+                            apply_uv_grab_from_cache(obj, self._graph, self._grab_cache, total_delta, commit=True)
                 else:
                     self._apply_point_brush(context, obj, win_region, rx, ry, bool(event.ctrl))
             area.tag_redraw()
@@ -1244,10 +1316,8 @@ def _selected_seed_nodes(bm: bmesh.types.BMesh, graph: UVGraph) -> tuple[set[int
     return seeds, ref_poly
 
 
-def compute_selection_tangent_frame(
-    obj: bpy.types.Object,
-) -> Optional[tuple[Vector, Vector, Vector, Vector]]:
-    """Return orthonormal `(centroid_w, tangent_u_w, bitangent_v_w, normal_w)` for Edit Mode selection."""
+def compute_selection_uv_basis(obj: bpy.types.Object) -> Optional[dict]:
+    """Compute world-space selection centroid, normal, actual `(T_u, T_v)` UV tangent vectors & scales."""
     if obj is None or obj.type != "MESH" or obj.mode != "EDIT":
         return None
     bm = bmesh.from_edit_mesh(obj.data)
@@ -1262,7 +1332,6 @@ def compute_selection_tangent_frame(
 
     sel_faces = [f for f in bm.faces if f.select]
     if not sel_faces:
-        # Derive normal and tangent from faces incident to selected verts
         face_set = {f for v in sel_verts for f in v.link_faces}
         sel_faces = list(face_set)
 
@@ -1272,38 +1341,121 @@ def compute_selection_tangent_frame(
     if norm_acc.length < 1e-8:
         for v in sel_verts:
             norm_acc += nmat @ v.normal
-    if norm_acc.length < 1e-8:
-        normal_w = Vector((0.0, 0.0, 1.0))
-    else:
-        normal_w = norm_acc.normalized()
+    normal_w = norm_acc.normalized() if norm_acc.length >= 1e-8 else Vector((0.0, 0.0, 1.0))
 
     uv_layer = bm.loops.layers.uv.active
-    tangent_acc = Vector((0.0, 0.0, 0.0))
+    tu_acc = Vector((0.0, 0.0, 0.0))
+    tv_acc = Vector((0.0, 0.0, 0.0))
+    area_acc = 0.0
     if uv_layer is not None:
         rot3 = mw.to_3x3()
         for f in sel_faces:
-            if len(f.loops) < 3:
+            loops = f.loops
+            if len(loops) < 3:
                 continue
-            l0, l1, l2 = f.loops[0], f.loops[1], f.loops[2]
-            e1 = rot3 @ (l1.vert.co - l0.vert.co)
-            e2 = rot3 @ (l2.vert.co - l0.vert.co)
+            l0 = loops[0]
             u0 = l0[uv_layer].uv
-            u1 = l1[uv_layer].uv
-            u2 = l2[uv_layer].uv
-            du1, dv1 = u1.x - u0.x, u1.y - u0.y
-            du2, dv2 = u2.x - u0.x, u2.y - u0.y
-            det_uv = du1 * dv2 - du2 * dv1
-            if abs(det_uv) > 1e-10:
-                dp_du = (e1 * dv2 - e2 * dv1) / det_uv
-                if dp_du.length > 1e-8:
-                    tangent_acc += dp_du.normalized()
+            for k in range(1, len(loops) - 1):
+                lk = loops[k]
+                lk1 = loops[k + 1]
+                e1 = rot3 @ (lk.vert.co - l0.vert.co)
+                e2 = rot3 @ (lk1.vert.co - l0.vert.co)
+                tri_area = 0.5 * e1.cross(e2).length
+                if tri_area < 1e-10:
+                    continue
+                uk = lk[uv_layer].uv
+                uk1 = lk1[uv_layer].uv
+                du1, dv1 = uk.x - u0.x, uk.y - u0.y
+                du2, dv2 = uk1.x - u0.x, uk1.y - u0.y
+                det_uv = du1 * dv2 - du2 * dv1
+                if abs(det_uv) > 1e-10:
+                    dp_du = (e1 * dv2 - e2 * dv1) / det_uv
+                    dp_dv = (e2 * du1 - e1 * du2) / det_uv
+                    if dp_du.length > 1e-8 and dp_dv.length > 1e-8:
+                        tu_acc += dp_du * tri_area
+                        tv_acc += dp_dv * tri_area
+                        area_acc += tri_area
 
-    t_proj = tangent_acc - normal_w * tangent_acc.dot(normal_w)
-    if t_proj.length < 1e-6:
-        t_proj = normal_w.orthogonal()
-    tangent_w = t_proj.normalized()
-    bitangent_w = normal_w.cross(tangent_w).normalized()
-    return centroid_w, tangent_w, bitangent_w, normal_w
+    if area_acc > 1e-10:
+        tu_mean = tu_acc / area_acc
+        tv_mean = tv_acc / area_acc
+        tu_tan = tu_mean - normal_w * tu_mean.dot(normal_w)
+        tv_tan = tv_mean - normal_w * tv_mean.dot(normal_w)
+    else:
+        tu_tan = Vector((0.0, 0.0, 0.0))
+        tv_tan = Vector((0.0, 0.0, 0.0))
+
+    if tu_tan.length < 1e-6:
+        tu_tan = normal_w.orthogonal().normalized()
+    if tv_tan.length < 1e-6:
+        tv_tan = normal_w.cross(tu_tan).normalized() * max(tu_tan.length, 1e-6)
+
+    scale_u = max(float(tu_tan.length), 1e-6)
+    scale_v = max(float(tv_tan.length), 1e-6)
+    tu_dir = tu_tan.normalized()
+    tv_dir = tv_tan.normalized()
+    handedness = 1.0 if tu_dir.cross(tv_dir).dot(normal_w) >= 0.0 else -1.0
+
+    return {
+        "centroid_w": centroid_w,
+        "normal_w": normal_w,
+        "tu_tan": tu_tan,
+        "tv_tan": tv_tan,
+        "tu_dir": tu_dir,
+        "tv_dir": tv_dir,
+        "scale_u": scale_u,
+        "scale_v": scale_v,
+        "handedness": handedness,
+    }
+
+
+def compute_selection_tangent_frame(
+    obj: bpy.types.Object,
+) -> Optional[tuple[Vector, Vector, Vector, Vector]]:
+    """Return `(centroid_w, tangent_u_w, bitangent_v_w, normal_w)` using the selection's UV tangent basis."""
+    basis = compute_selection_uv_basis(obj)
+    if basis is None:
+        return None
+    return basis["centroid_w"], basis["tu_dir"], basis["tv_dir"], basis["normal_w"]
+
+
+def compute_uv_translate_delta(
+    dP_w: Vector,
+    basis: dict,
+    axis_lock: str = "NONE",
+) -> tuple[float, float]:
+    """Convert 3D tangent-plane drag `dP_w` to inverted `(du, dv)` so texture follows the arrow 1:1."""
+    if axis_lock == "U":
+        du = float(dP_w.dot(basis["tu_dir"])) / max(float(basis["scale_u"]), 1e-6)
+        return (-du, 0.0)
+    if axis_lock == "V":
+        dv = float(dP_w.dot(basis["tv_dir"])) / max(float(basis["scale_v"]), 1e-6)
+        return (0.0, -dv)
+
+    tu = basis["tu_tan"]
+    tv = basis["tv_tan"]
+    g00 = float(tu.dot(tu))
+    g01 = float(tu.dot(tv))
+    g11 = float(tv.dot(tv))
+    rhs0 = float(dP_w.dot(tu))
+    rhs1 = float(dP_w.dot(tv))
+    det = g00 * g11 - g01 * g01
+    if abs(det) > 1e-12:
+        du = (g11 * rhs0 - g01 * rhs1) / det
+        dv = (g00 * rhs1 - g01 * rhs0) / det
+    else:
+        du = float(dP_w.dot(basis["tu_dir"])) / max(float(basis["scale_u"]), 1e-6)
+        dv = float(dP_w.dot(basis["tv_dir"])) / max(float(basis["scale_v"]), 1e-6)
+    return (-du, -dv)
+
+
+def compute_uv_rotate_angle(
+    accum_screen_angle: float,
+    handedness: float = 1.0,
+    view_sign: float = 1.0,
+) -> float:
+    """Convert screen-space angle delta into UV rotation angle so clockwise drag rotates texture clockwise."""
+    return -float(accum_screen_angle) * float(handedness) * float(view_sign)
 
 
 def _matrix_from_axes(loc: Vector, x_ax: Vector, y_ax: Vector, z_ax: Vector) -> Matrix:
@@ -1388,22 +1540,37 @@ class AUTOUV_OT_viewport_transform(bpy.types.Operator):
             for lp in f.loops
         ]
 
+        self._uv_basis = compute_selection_uv_basis(obj)
         piv_uv = np.mean([self._nodes[s].uv for s in self._seeds], axis=0)
         piv_3d = np.mean([self._nodes[s].co_3d for s in self._seeds], axis=0)
         self._pivot_uv = (float(piv_uv[0]), float(piv_uv[1]))
-        self._pivot_world = obj.matrix_world @ Vector((float(piv_3d[0]), float(piv_3d[1]), float(piv_3d[2])))
+        if self._uv_basis is not None:
+            self._pivot_world = self._uv_basis["centroid_w"].copy()
+            self._normal_w = self._uv_basis["normal_w"].copy()
+        else:
+            self._pivot_world = obj.matrix_world @ Vector((float(piv_3d[0]), float(piv_3d[1]), float(piv_3d[2])))
+            self._normal_w = Vector((0.0, 0.0, 1.0))
+
         piv_2d = view3d_utils.location_3d_to_region_2d(win_region, context.region_data, self._pivot_world)
         self._pivot_screen = (
             float(piv_2d.x) if piv_2d else 0.5 * win_region.width,
             float(piv_2d.y) if piv_2d else 0.5 * win_region.height,
         )
 
-        self._jac_info = _poly_uv_jacobian(self._graph, ref_poly) if ref_poly is not None else None
         self._start_mouse = (float(event.mouse_x - win_region.x), float(event.mouse_y - win_region.y))
         self._cur_mouse = self._start_mouse
+        ray_d = view3d_utils.region_2d_to_vector_3d(win_region, context.region_data, self._start_mouse)
+        self._view_sign = 1.0 if self._normal_w.dot(-ray_d) >= 0.0 else -1.0
+        a0 = math.atan2(self._start_mouse[1] - self._pivot_screen[1], self._start_mouse[0] - self._pivot_screen[0])
+        self._last_screen_angle = a0
+        self._accum_screen_angle = 0.0
         self._axis_lock = str(self.axis_lock)
         self._area_ptr = area.as_pointer()
         self._draw_handle = None
+
+        settings = getattr(context.scene, "autouv_settings", None)
+        if settings is not None:
+            settings.uv_transform_tool = str(self.mode)
 
         self._recompute_weights(context)
         if not bpy.app.background:
@@ -1492,26 +1659,47 @@ class AUTOUV_OT_viewport_transform(bpy.types.Operator):
         scale_factor = 1.0
 
         if self.mode == "TRANSLATE" and context.region_data is not None:
-            p_start = view3d_utils.region_2d_to_location_3d(win_region, context.region_data, self._start_mouse, self._pivot_world)
-            p_cur = view3d_utils.region_2d_to_location_3d(win_region, context.region_data, self._cur_mouse, self._pivot_world)
-            inv_rot = obj.matrix_world.inverted().to_3x3()
-            d_loc = inv_rot @ (p_cur - p_start)
-            if self._jac_info is not None:
-                t1, t2, jac = self._jac_info
-                dt = np.array([float(np.dot((d_loc.x, d_loc.y, d_loc.z), t1)), float(np.dot((d_loc.x, d_loc.y, d_loc.z), t2))])
-                duv = jac @ dt
-                if np.isfinite(duv).all():
-                    delta_uv = (-float(duv[0]), -float(duv[1]))
+            rv3d = context.region_data
+            ro0 = view3d_utils.region_2d_to_origin_3d(win_region, rv3d, self._start_mouse)
+            rd0 = view3d_utils.region_2d_to_vector_3d(win_region, rv3d, self._start_mouse)
+            ro1 = view3d_utils.region_2d_to_origin_3d(win_region, rv3d, self._cur_mouse)
+            rd1 = view3d_utils.region_2d_to_vector_3d(win_region, rv3d, self._cur_mouse)
+            plane_n = self._normal_w if abs(rd1.dot(self._normal_w)) >= 0.15 else (rv3d.view_rotation @ Vector((0.0, 0.0, 1.0)))
+            p_start = intersect_line_plane(ro0, ro0 + rd0, self._pivot_world, plane_n)
+            p_cur = intersect_line_plane(ro1, ro1 + rd1, self._pivot_world, plane_n)
+            if p_start is None or p_cur is None:
+                p_start = view3d_utils.region_2d_to_location_3d(win_region, rv3d, self._start_mouse, self._pivot_world)
+                p_cur = view3d_utils.region_2d_to_location_3d(win_region, rv3d, self._cur_mouse, self._pivot_world)
+            dP_w = p_cur - p_start
+            if self._uv_basis is not None:
+                duv = compute_uv_translate_delta(dP_w, self._uv_basis, axis_lock=self._axis_lock)
+                if math.isfinite(duv[0]) and math.isfinite(duv[1]):
+                    delta_uv = duv
             else:
-                delta_uv = (dx_px * 0.002, dy_px * 0.002)
+                delta_uv = (-dx_px * 0.002, -dy_px * 0.002)
         elif self.mode == "ROTATE":
-            a0 = math.atan2(self._start_mouse[1] - self._pivot_screen[1], self._start_mouse[0] - self._pivot_screen[0])
-            a1 = math.atan2(self._cur_mouse[1] - self._pivot_screen[1], self._cur_mouse[0] - self._pivot_screen[0])
-            angle_rad = a1 - a0
+            handedness = self._uv_basis["handedness"] if self._uv_basis is not None else 1.0
+            angle_rad = compute_uv_rotate_angle(self._accum_screen_angle, handedness, self._view_sign)
         else:
-            r0 = max(12.0, math.hypot(self._start_mouse[0] - self._pivot_screen[0], self._start_mouse[1] - self._pivot_screen[1]))
-            r1 = math.hypot(self._cur_mouse[0] - self._pivot_screen[0], self._cur_mouse[1] - self._pivot_screen[1])
-            scale_factor = max(0.05, r1 / r0)
+            visual_scale = 1.0
+            if self._axis_lock in {"U", "V"} and self._uv_basis is not None and context.region_data is not None:
+                ax_dir = self._uv_basis["tu_dir"] if self._axis_lock == "U" else self._uv_basis["tv_dir"]
+                p0_2 = view3d_utils.location_3d_to_region_2d(win_region, context.region_data, self._pivot_world)
+                p1_2 = view3d_utils.location_3d_to_region_2d(win_region, context.region_data, self._pivot_world + ax_dir)
+                if p0_2 is not None and p1_2 is not None and (p1_2 - p0_2).length > 1e-3:
+                    ax_2d = (p1_2 - p0_2).normalized()
+                    d_along = dx_px * float(ax_2d.x) + dy_px * float(ax_2d.y)
+                    ref_px = max(48.0, float((p1_2 - p0_2).length))
+                    visual_scale = max(0.05, 1.0 + d_along / ref_px)
+                else:
+                    r0 = max(12.0, math.hypot(self._start_mouse[0] - self._pivot_screen[0], self._start_mouse[1] - self._pivot_screen[1]))
+                    r1 = math.hypot(self._cur_mouse[0] - self._pivot_screen[0], self._cur_mouse[1] - self._pivot_screen[1])
+                    visual_scale = max(0.05, r1 / r0)
+            else:
+                r0 = max(12.0, math.hypot(self._start_mouse[0] - self._pivot_screen[0], self._start_mouse[1] - self._pivot_screen[1]))
+                r1 = math.hypot(self._cur_mouse[0] - self._pivot_screen[0], self._cur_mouse[1] - self._pivot_screen[1])
+                visual_scale = max(0.05, r1 / r0)
+            scale_factor = max(0.05, min(20.0, 1.0 / visual_scale))
 
         apply_uv_transform_bmesh(
             bm,
@@ -1582,16 +1770,22 @@ class AUTOUV_OT_viewport_transform(bpy.types.Operator):
         if event.value == "PRESS":
             if event.type == "G":
                 self.mode = "TRANSLATE"
+                if settings is not None:
+                    settings.uv_transform_tool = "TRANSLATE"
                 self._apply_current_delta(context, obj, win_region)
                 area.tag_redraw()
                 return {"RUNNING_MODAL"}
             if event.type == "R":
                 self.mode = "ROTATE"
+                if settings is not None:
+                    settings.uv_transform_tool = "ROTATE"
                 self._apply_current_delta(context, obj, win_region)
                 area.tag_redraw()
                 return {"RUNNING_MODAL"}
             if event.type == "S":
                 self.mode = "SCALE"
+                if settings is not None:
+                    settings.uv_transform_tool = "SCALE"
                 self._apply_current_delta(context, obj, win_region)
                 area.tag_redraw()
                 return {"RUNNING_MODAL"}
@@ -1608,6 +1802,10 @@ class AUTOUV_OT_viewport_transform(bpy.types.Operator):
 
         if event.type == "MOUSEMOVE":
             self._cur_mouse = (float(event.mouse_x - win_region.x), float(event.mouse_y - win_region.y))
+            a_cur = math.atan2(self._cur_mouse[1] - self._pivot_screen[1], self._cur_mouse[0] - self._pivot_screen[0])
+            da = math.atan2(math.sin(a_cur - self._last_screen_angle), math.cos(a_cur - self._last_screen_angle))
+            self._accum_screen_angle += da
+            self._last_screen_angle = a_cur
             self._apply_current_delta(context, obj, win_region)
             area.tag_redraw()
             return {"RUNNING_MODAL"}
@@ -1658,27 +1856,27 @@ class VIEW3D_GGT_autouv_transform(bpy.types.GizmoGroup):
 
     def setup(self, _context: bpy.types.Context) -> None:
         self._move_u = self._make_handle(
-            "GIZMO_GT_arrow_3d", "TRANSLATE", "U", (0.95, 0.25, 0.25), 0.72, "NORMAL"
+            "GIZMO_GT_arrow_3d", "TRANSLATE", "U", (0.95, 0.24, 0.24), 0.95, "NORMAL"
         )
         self._move_v = self._make_handle(
-            "GIZMO_GT_arrow_3d", "TRANSLATE", "V", (0.28, 0.88, 0.35), 0.72, "NORMAL"
+            "GIZMO_GT_arrow_3d", "TRANSLATE", "V", (0.24, 0.90, 0.34), 0.95, "NORMAL"
         )
         self._move_free = self._make_handle(
-            "GIZMO_GT_move_3d", "TRANSLATE", "NONE", (0.35, 0.85, 1.0), 0.16, "RING_2D"
+            "GIZMO_GT_move_3d", "TRANSLATE", "NONE", (0.35, 0.85, 1.0), 0.22, "RING_2D"
         )
         self._rot_ring = self._make_handle(
-            "GIZMO_GT_dial_3d", "ROTATE", "NONE", (0.32, 0.65, 1.0), 0.80
+            "GIZMO_GT_dial_3d", "ROTATE", "NONE", (0.28, 0.68, 1.0), 1.00
         )
         if hasattr(self._rot_ring, "line_width"):
-            self._rot_ring.line_width = 2.5
+            self._rot_ring.line_width = 3.0
         self._scale_u = self._make_handle(
-            "GIZMO_GT_arrow_3d", "SCALE", "U", (1.0, 0.55, 0.18), 0.60, "BOX"
+            "GIZMO_GT_arrow_3d", "SCALE", "U", (0.95, 0.24, 0.24), 0.95, "BOX"
         )
         self._scale_v = self._make_handle(
-            "GIZMO_GT_arrow_3d", "SCALE", "V", (0.72, 0.92, 0.22), 0.60, "BOX"
+            "GIZMO_GT_arrow_3d", "SCALE", "V", (0.24, 0.90, 0.34), 0.95, "BOX"
         )
         self._scale_free = self._make_handle(
-            "GIZMO_GT_arrow_3d", "SCALE", "NONE", (0.98, 0.78, 0.25), 0.52, "BOX"
+            "GIZMO_GT_move_3d", "SCALE", "NONE", (0.98, 0.78, 0.22), 0.22, "RING_2D"
         )
         self._all_gizmos = (
             self._move_u,
@@ -1691,23 +1889,40 @@ class VIEW3D_GGT_autouv_transform(bpy.types.GizmoGroup):
         )
 
     def _update_handles(self, context: bpy.types.Context) -> None:
-        frame = compute_selection_tangent_frame(context.active_object)
-        if frame is None:
+        basis = compute_selection_uv_basis(context.active_object)
+        if basis is None:
             for gz in self._all_gizmos:
                 gz.hide = True
             return
 
-        centroid, t, b, n = frame
-        for gz in self._all_gizmos:
-            gz.hide = False
+        settings = getattr(context.scene, "autouv_settings", None)
+        active_tool = str(getattr(settings, "uv_transform_tool", "TRANSLATE")) if settings else "TRANSLATE"
 
-        self._move_u.matrix_basis = _basis_from_z(centroid, t, n)
-        self._move_v.matrix_basis = _basis_from_z(centroid, b, n)
-        self._move_free.matrix_basis = _matrix_from_axes(centroid, t, b, n)
-        self._rot_ring.matrix_basis = _matrix_from_axes(centroid, t, b, n)
-        self._scale_u.matrix_basis = _basis_from_z(centroid, -t, n)
-        self._scale_v.matrix_basis = _basis_from_z(centroid, -b, n)
-        self._scale_free.matrix_basis = _basis_from_z(centroid, (t + b).normalized(), n)
+        centroid = basis["centroid_w"]
+        t = basis["tu_dir"]
+        b = basis["tv_dir"]
+        n = basis["normal_w"]
+
+        for gz in self._all_gizmos:
+            gz.hide = True
+
+        if active_tool == "TRANSLATE":
+            self._move_u.hide = False
+            self._move_v.hide = False
+            self._move_free.hide = False
+            self._move_u.matrix_basis = _basis_from_z(centroid, t, n)
+            self._move_v.matrix_basis = _basis_from_z(centroid, b, n)
+            self._move_free.matrix_basis = _matrix_from_axes(centroid, t, b, n)
+        elif active_tool == "ROTATE":
+            self._rot_ring.hide = False
+            self._rot_ring.matrix_basis = _basis_from_z(centroid, n, t)
+        else:
+            self._scale_u.hide = False
+            self._scale_v.hide = False
+            self._scale_free.hide = False
+            self._scale_u.matrix_basis = _basis_from_z(centroid, t, n)
+            self._scale_v.matrix_basis = _basis_from_z(centroid, b, n)
+            self._scale_free.matrix_basis = _matrix_from_axes(centroid, t, b, n)
 
     def refresh(self, context: bpy.types.Context) -> None:
         self._update_handles(context)

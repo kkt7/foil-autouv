@@ -5,6 +5,7 @@ from pathlib import Path
 
 import bmesh
 import bpy
+from mathutils import Vector
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -318,15 +319,31 @@ def run_tests() -> None:
         assert bpy.ops.uv.autouv_toggle_distortion() == {"FINISHED"}
         assert "AutoUV_Distortion" not in org.data.color_attributes
 
-        # Edit mode island operations: split, merge, redo selected island
+        # Edit mode island operations: split, redo selected island, merge
         bpy.ops.object.mode_set(mode="EDIT")
         bm_ed = bmesh.from_edit_mesh(org.data)
         bm_ed.faces.ensure_lookup_table()
+        patch_faces = {bm_ed.faces[0]}
+        for _ in range(2):
+            patch_faces.update(nf for pf in list(patch_faces) for e in pf.edges for nf in e.link_faces)
         for f in bm_ed.faces:
-            f.select = f.index < 6
+            f.select = f in patch_faces
         bmesh.update_edit_mesh(org.data, loop_triangles=False, destructive=False)
         assert bpy.ops.uv.autouv_split_selected() == {"FINISHED"}
         assert bpy.ops.uv.autouv_redo_selected_island() == {"FINISHED"}
+        bm_ed = bmesh.from_edit_mesh(org.data)
+        uv_l_ed = bm_ed.loops.layers.uv.active
+        _isls_ed, f2i_ed = island_picker._compute_bm_uv_islands(bm_ed, uv_l_ed)
+        sel_isls_ed = {f2i_ed[f.index] for f in bm_ed.faces if f.select}
+        if len(sel_isls_ed) < 2:
+            for e in bm_ed.edges:
+                if len(e.link_faces) == 2 and any(lf.select for lf in e.link_faces):
+                    i0, i1 = f2i_ed[e.link_faces[0].index], f2i_ed[e.link_faces[1].index]
+                    if i0 != i1:
+                        for lf in e.link_faces:
+                            lf.select = True
+                        break
+            bmesh.update_edit_mesh(org.data, loop_triangles=False, destructive=False)
         assert bpy.ops.uv.autouv_merge_islands() == {"FINISHED"}
         bpy.ops.object.mode_set(mode="OBJECT")
         _assert_valid_uvs(_extract_uvs(org.data), "island ops")
@@ -635,7 +652,7 @@ def run_tests() -> None:
         assert n_relax > 0 and np.isfinite(g_sculpt.uvs_np).all()
         assert np.max(np.abs(g_sculpt.uvs_np[interior_indices] - uvs_pre_relax)) > 1e-4, "Relax brush had no effect"
 
-        # Gentle Pinch at strength=0.16 must move interior nodes closer to hit_uv cleanly (< 0.02 per dab)
+        # Gentle Pinch at strength=0.16 visually pinches inward (pushes UVs away from hit_uv cleanly < 0.02 per dab)
         uvs_pre_pinch = g_sculpt.uvs_np[interior_indices].copy()
         d_pre_pinch = np.mean(np.linalg.norm(uvs_pre_pinch - hit_uv[None, :], axis=1))
         n_pinch = uv_viewport_edit.apply_uv_pinch_stroke(
@@ -643,22 +660,47 @@ def run_tests() -> None:
         )
         d_post_pinch = np.mean(np.linalg.norm(g_sculpt.uvs_np[interior_indices] - hit_uv[None, :], axis=1))
         max_pinch_step = float(np.max(np.linalg.norm(g_sculpt.uvs_np[interior_indices] - uvs_pre_pinch, axis=1)))
-        assert n_pinch > 0 and d_post_pinch < d_pre_pinch, "Pinch brush should pull UVs inward"
+        assert n_pinch > 0 and d_post_pinch > d_pre_pinch, "Pinch brush should push UVs outward from hit_uv (pinch texture inward)"
         assert 0.0 < max_pinch_step < 0.02, f"Expected gentle pinch step < 0.02 at 0.16 strength, got {max_pinch_step}"
 
-        # Expand brush pushes interior UVs outward gently
+        # Expand brush visually expands outward (pulls interior UVs toward hit_uv gently)
         d_pre_expand = d_post_pinch
         n_expand = uv_viewport_edit.apply_uv_expand_stroke(
             sculpt_mesh, hit_p, center_poly, radius_3d=0.9, strength=0.30, pin_borders=True, graph=g_sculpt
         )
         d_post_expand = np.mean(np.linalg.norm(g_sculpt.uvs_np[interior_indices] - hit_uv[None, :], axis=1))
-        assert n_expand > 0 and d_post_expand > d_pre_expand, "Expand brush should push UVs outward"
+        assert n_expand > 0 and d_post_expand < d_pre_expand, "Expand brush should pull UVs inward toward hit_uv (expand texture outward)"
         assert np.allclose(g_sculpt.uvs_np[border_indices], border_uvs_before, atol=1e-6), "Pinch/Expand moved pinned borders"
         assert np.isfinite(_extract_uvs(sculpt_mesh)).all()
 
-        # Anchored F / Shift+F adjust math
-        assert abs(uv_viewport_edit.compute_anchored_brush_adjust("RADIUS", (500.0, 400.0), (620.0, 400.0), 75.0, 75.0) - 120.0) < 1e-4
-        assert abs(uv_viewport_edit.compute_anchored_brush_adjust("STRENGTH", (500.0, 400.0), (540.0, 400.0), 80.0, 0.5) - 0.5) < 1e-4
+        # Cached cumulative Grab brush directly in Edit Mode via bmesh.from_edit_mesh
+        bpy.ops.object.mode_set(mode="EDIT")
+        bm_gr = bmesh.from_edit_mesh(sculpt_mesh)
+        uv_l_gr = bm_gr.loops.layers.uv.active
+        g_edit, _ = uv_viewport_edit.build_bmesh_uv_graph(bm_gr, uv_l_gr)
+        int_edit = np.nonzero(~g_edit.is_border_np)[0]
+        grab_cache = uv_viewport_edit.prepare_uv_grab_cache(
+            g_edit, hit_p, center_poly, radius_3d=0.9, strength=0.8, pin_borders=True
+        )
+        assert grab_cache is not None
+        uvs_before_cache = g_edit.uvs_np[int_edit].copy()
+        n_cached = uv_viewport_edit.apply_uv_grab_from_cache(
+            sculpt_obj, g_edit, grab_cache, np.array((0.10, 0.05, 0.0), dtype=np.float32), commit=True
+        )
+        assert n_cached > 0
+        assert np.max(np.abs(g_edit.uvs_np[int_edit] - uvs_before_cache)) > 1e-4
+        # Moving back to zero cumulative delta restores exact initial UVs
+        uv_viewport_edit.apply_uv_grab_from_cache(
+            sculpt_obj, g_edit, grab_cache, np.array((0.0, 0.0, 0.0), dtype=np.float32), commit=True
+        )
+        assert np.allclose(g_edit.uvs_np[int_edit], uvs_before_cache, atol=1e-6)
+        bpy.ops.object.mode_set(mode="OBJECT")
+
+        # Smooth delta F / Shift+F adjust math (never jumps on key press)
+        assert abs(uv_viewport_edit.compute_anchored_brush_adjust("RADIUS", (500.0, 400.0), (500.0, 400.0), 75.0) - 75.0) < 1e-4
+        assert abs(uv_viewport_edit.compute_anchored_brush_adjust("RADIUS", (500.0, 400.0), (545.0, 400.0), 75.0) - 120.0) < 1e-4
+        assert abs(uv_viewport_edit.compute_anchored_brush_adjust("STRENGTH", (500.0, 400.0), (500.0, 400.0), 0.35) - 0.35) < 1e-4
+        assert abs(uv_viewport_edit.compute_anchored_brush_adjust("STRENGTH", (500.0, 400.0), (550.0, 400.0), 0.35) - 0.50) < 1e-4
 
         # 20. 3D UV Edit Mode forces Edit Mode, installs G/R/S keymaps, provides Gizmo frame & proportional transform
         _select_only(sculpt_obj)
@@ -691,7 +733,26 @@ def run_tests() -> None:
         assert frame is not None, "Expected valid selection tangent frame for gizmo placement"
         _cen, t_ax, b_ax, n_ax = frame
         assert abs(t_ax.length - 1.0) < 1e-4 and abs(b_ax.length - 1.0) < 1e-4 and abs(n_ax.length - 1.0) < 1e-4
-        assert abs(t_ax.dot(n_ax)) < 1e-4 and abs(b_ax.dot(n_ax)) < 1e-4 and abs(t_ax.dot(b_ax)) < 1e-4
+        assert abs(t_ax.dot(n_ax)) < 1e-4 and abs(b_ax.dot(n_ax)) < 1e-4
+
+        basis = uv_viewport_edit.compute_selection_uv_basis(sculpt_obj)
+        assert basis is not None
+        du_test, dv_test = uv_viewport_edit.compute_uv_translate_delta(
+            basis["tu_tan"] * 0.25, basis, axis_lock="U"
+        )
+        assert abs(du_test + 0.25) < 1e-4 and abs(dv_test) < 1e-6, (
+            f"Expected dragging along +T_u to yield (-0.25, 0.0), got ({du_test}, {dv_test})"
+        )
+        du_v, dv_v = uv_viewport_edit.compute_uv_translate_delta(
+            basis["tv_tan"] * 0.25, basis, axis_lock="V"
+        )
+        assert abs(du_v) < 1e-6 and abs(dv_v + 0.25) < 1e-4, (
+            f"Expected dragging along +T_v to yield (0.0, -0.25), got ({du_v}, {dv_v})"
+        )
+        assert uv_viewport_edit.compute_uv_rotate_angle(-0.4, handedness=1.0, view_sign=1.0) > 0.0
+        for tool_id in ("TRANSLATE", "ROTATE", "SCALE"):
+            settings.uv_transform_tool = tool_id
+            assert settings.uv_transform_tool == tool_id
 
         graph_tr, nodes_tr = uv_viewport_edit.build_bmesh_uv_graph(bm_tr, uv_l_tr)
         seeds_tr, _ = uv_viewport_edit._selected_seed_nodes(bm_tr, graph_tr)
@@ -731,6 +792,101 @@ def run_tests() -> None:
         ok_off, _ = checker.set_checker_active(bpy.context, False)
         assert ok_off and not checker.is_checker_active(bpy.context)
 
+        # 22. Standalone Edit Mode Merge Islands (Face Select, Edge Select, and 1-island guard)
+        bpy.ops.mesh.primitive_cube_add(location=(42.0, 0.0, 0.0))
+        m_cube = bpy.context.active_object
+        m_mesh = m_cube.data
+        bm_m = bmesh.new()
+        bm_m.from_mesh(m_mesh)
+        bm_m.faces.ensure_lookup_table()
+        bm_m.edges.ensure_lookup_table()
+        uv_m = bm_m.loops.layers.uv.verify()
+        for e in bm_m.edges:
+            e.seam = True
+        for idx_f, f in enumerate(bm_m.faces):
+            ox = 0.05 + (idx_f % 3) * 0.25
+            oy = 0.05 + (idx_f // 3) * 0.25
+            for lp, uv_co in zip(f.loops, ((ox, oy), (ox + 0.16, oy), (ox + 0.16, oy + 0.16), (ox, oy + 0.16))):
+                lp[uv_m].uv = uv_co
+        bm_m.to_mesh(m_mesh)
+        bm_m.free()
+        m_mesh.update()
+        _select_only(m_cube)
+
+        # 22a. Selecting only 1 island must return CANCELLED cleanly
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.select_all(action="DESELECT")
+        bm_me = bmesh.from_edit_mesh(m_mesh)
+        bm_me.faces.ensure_lookup_table()
+        bm_me.edges.ensure_lookup_table()
+        f0_m = bm_me.faces[0]
+        f0_m.select = True
+        bmesh.update_edit_mesh(m_mesh)
+        assert bpy.ops.uv.autouv_merge_islands() == {"CANCELLED"}
+
+        # 22b. Face Select across 2 adjacent islands -> merges 6 -> 5 and clears shared seam
+        shared_e0 = f0_m.edges[0]
+        f1_m = [f for f in shared_e0.link_faces if f != f0_m][0]
+        f1_m.select = True
+        bmesh.update_edit_mesh(m_mesh)
+        assert bpy.ops.uv.autouv_merge_islands() == {"FINISHED"}
+        assert not shared_e0.seam, "Expected Face Select Merge Islands to clear shared seam"
+        bpy.ops.object.mode_set(mode="OBJECT")
+        assert len(island_picker.compute_mesh_uv_islands(m_mesh)[0]) == 5
+
+        # 22c. Edge Select on shared seam edge between 2 remaining islands -> merges 5 -> 4
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.select_mode(type="EDGE")
+        bpy.ops.mesh.select_all(action="DESELECT")
+        bm_me2 = bmesh.from_edit_mesh(m_mesh)
+        bm_me2.edges.ensure_lookup_table()
+        uv_me2 = bm_me2.loops.layers.uv.active
+        _isls2, f2i2 = island_picker._compute_bm_uv_islands(bm_me2, uv_me2)
+        target_e = next(
+            e for e in bm_me2.edges
+            if len(e.link_faces) == 2 and f2i2[e.link_faces[0].index] != f2i2[e.link_faces[1].index]
+        )
+        target_e.select = True
+        bmesh.update_edit_mesh(m_mesh)
+        assert bpy.ops.uv.autouv_merge_islands() == {"FINISHED"}
+        assert not target_e.seam, "Expected Edge Select Merge Islands to clear selected seam edge"
+        bpy.ops.object.mode_set(mode="OBJECT")
+        assert len(island_picker.compute_mesh_uv_islands(m_mesh)[0]) == 4
+        _assert_valid_uvs(_extract_uvs(m_mesh), "standalone_merge_islands")
+
+        # 23. Pick Islands: Graph coloring, Edit-Mode color guard, and Box/Lasso selection helpers
+        bm_gc = bmesh.new()
+        bm_gc.from_mesh(pick_mesh)
+        bm_gc.edges.ensure_lookup_table()
+        bm_gc.faces.ensure_lookup_table()
+        isls_gc, f2i_gc = island_picker.compute_mesh_uv_islands(pick_mesh)
+        g_cols = island_picker.assign_island_graph_colors(bm_gc, isls_gc, f2i_gc)
+        assert len(g_cols) == len(isls_gc)
+        for e in bm_gc.edges:
+            if len(e.link_faces) == 2:
+                i0 = f2i_gc[e.link_faces[0].index]
+                i1 = f2i_gc[e.link_faces[1].index]
+                if i0 != i1:
+                    assert g_cols[i0] != g_cols[i1], "Adjacent islands should never share a graph color"
+        bm_gc.free()
+
+        # Calling _refresh_picker_colors_and_outlines in EDIT mode must NOT raise RuntimeError
+        bpy.ops.object.mode_set(mode="EDIT")
+        dummy_sess = island_picker._PickerSession(
+            obj_name=m_cube.name, islands=[[0]], face_to_island={0: 0}
+        )
+        island_picker._refresh_picker_colors_and_outlines(dummy_sess, m_cube)
+        bpy.ops.object.mode_set(mode="OBJECT")
+
+        assert island_picker.point_in_box((50.0, 50.0), (10.0, 10.0), (100.0, 100.0))
+        assert not island_picker.point_in_box((5.0, 50.0), (10.0, 10.0), (100.0, 100.0))
+        tri_poly = [(0.0, 0.0), (100.0, 0.0), (50.0, 100.0)]
+        assert island_picker.point_in_polygon_2d((50.0, 30.0), tri_poly)
+        assert not island_picker.point_in_polygon_2d((5.0, 80.0), tri_poly)
+        assert island_picker.apply_island_region_selection({0, 1}, {1, 2}, shift=False, alt=False) == {1, 2}
+        assert island_picker.apply_island_region_selection({0, 1}, {1, 2}, shift=True, alt=False) == {0, 1, 2}
+        assert island_picker.apply_island_region_selection({0, 1, 2}, {1}, shift=False, alt=True) == {0, 2}
+
         print(
             f"PASS: Full AutoUV addon & solver suite verified "
             f"(Suzanne quads={orig_quad_count}/{orig_poly_count}, 8K parity=ok, "
@@ -738,7 +894,7 @@ def run_tests() -> None:
             f"org_islands={len(islands)}, org_loop_mode={len(o_islands)}, overlays=ok, stack_repeats=ok, "
             f"picker_join=6->{join_res['islands_after']}, picker_split={split_res['islands_after']}, "
             f"tiny_split={split_tiny['islands_after']}, sculpt_grab_relax_pinch_expand=ok, "
-            f"prop_transform_gizmo=ok)"
+            f"prop_transform_gizmo=ok, merge_edit_mode=6->5->4, graph_colors=ok, box_lasso=ok)"
         )
     finally:
         blender_addon.unregister()

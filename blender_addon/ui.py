@@ -85,7 +85,10 @@ def _draw_autouv_ui(layout: bpy.types.Layout, context: bpy.types.Context, space_
             text=f"Picking Islands ({summary['picked_islands']} / {summary['total_islands']})",
             icon="EYEDROPPER",
         )
-        p_col.label(text="J Join • X Split • T Straighten • Esc Exit", icon="INFO")
+        sel_row = p_col.row(align=True)
+        sel_row.prop(settings, "picker_select_mode", expand=True)
+        p_col.label(text="Click Toggle • B Box • L Lasso • Shift Add • Alt Remove", icon="INFO")
+        p_col.label(text="J Join • X Split • T Straighten • Esc Exit", icon="KEYINGSET")
 
         p_col.separator(factor=0.4)
         join_row = p_col.row(align=True)
@@ -180,6 +183,9 @@ def _draw_autouv_ui(layout: bpy.types.Layout, context: bpy.types.Context, space_
             tcol.use_property_split = True
             tcol.use_property_decorate = False
             tcol.label(text="3D UV Transform (Edit Mode)", icon="ORIENTATION_LOCAL")
+            tool_row = tcol.row(align=True)
+            tool_row.prop(settings, "uv_transform_tool", expand=True)
+            tcol.separator(factor=0.3)
             op_row = tcol.row(align=True)
             op_g = op_row.operator(uv_viewport_edit.AUTOUV_OT_viewport_transform.bl_idname, text="Move (G)", icon="CON_LOCLIMIT")
             op_g.mode = "TRANSLATE"

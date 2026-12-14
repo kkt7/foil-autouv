@@ -22,11 +22,23 @@ PICKER_UNWRAP_MODE_ITEMS = [
     ("HARD_SURFACE", "Hard Surface", "Re-unwrap picked islands using Hard Surface Smart UV mode"),
 ]
 
+PICKER_SELECT_MODE_ITEMS = [
+    ("CLICK", "Click", "Click to toggle islands (Shift adds, Alt deselects)"),
+    ("BOX", "Box (B)", "Drag a box to select UV islands"),
+    ("LASSO", "Lasso (L)", "Drag a freehand lasso to select UV islands"),
+]
+
+UV_TRANSFORM_TOOL_ITEMS = [
+    ("TRANSLATE", "Move", "Show 3D UV Move gizmo handles"),
+    ("ROTATE", "Rotate", "Show 3D UV Rotate gizmo ring"),
+    ("SCALE", "Scale", "Show 3D UV Scale gizmo handles"),
+]
+
 UV_BRUSH_ITEMS = [
     ("GRAB", "Grab", "Grab and slide UVs smoothly across the 3D surface tangent plane"),
     ("RELAX", "Relax", "Smoothly relax UV stretching toward neighboring loops"),
-    ("PINCH", "Pinch", "Gently pull UVs toward the brush center (hold Ctrl to expand)"),
-    ("EXPAND", "Expand", "Gently push UVs outward from the brush center (hold Ctrl to pinch)"),
+    ("PINCH", "Pinch", "Pinch texture inward toward cursor (hold Ctrl to expand)"),
+    ("EXPAND", "Expand", "Expand texture outward from cursor (hold Ctrl to pinch)"),
 ]
 
 PROP_FALLOFF_ITEMS = [
@@ -189,6 +201,12 @@ class AUTOUV_PG_settings(bpy.types.PropertyGroup):
         description="Solver mode used by Unwrap These Again inside the viewport island picker",
         items=PICKER_UNWRAP_MODE_ITEMS,
         default="HARD_SURFACE",
+    )
+    picker_select_mode: bpy.props.EnumProperty(
+        name="Picker Tool",
+        description="Selection method in Pick Islands mode",
+        items=PICKER_SELECT_MODE_ITEMS,
+        default="CLICK",
     )
     picker_split_count: bpy.props.IntProperty(
         name="Split Count",
@@ -358,6 +376,12 @@ class AUTOUV_PG_settings(bpy.types.PropertyGroup):
     )
 
     # 3D Viewport UV Edit & Sculpt
+    uv_transform_tool: bpy.props.EnumProperty(
+        name="Transform Gizmo",
+        description="Active 3D viewport UV transform gizmo",
+        items=UV_TRANSFORM_TOOL_ITEMS,
+        default="TRANSLATE",
+    )
     uv_brush_type: bpy.props.EnumProperty(
         name="Brush",
         description="Active 3D viewport UV sculpt brush",
@@ -376,7 +400,7 @@ class AUTOUV_PG_settings(bpy.types.PropertyGroup):
         name="Strength",
         description="Brush stroke intensity (shortcut: Shift+F)",
         default=0.50,
-        min=0.05,
+        min=0.01,
         max=1.0,
         precision=2,
     )
