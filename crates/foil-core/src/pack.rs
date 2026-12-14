@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 
-use crate::mesh::PreparedMesh;
+use crate::fast_hash::HashSet;
+use crate::mesh::{norm_sq3, sub3, PreparedMesh};
 use crate::parameterize::ParameterizedChart;
 use crate::{UnwrapConfig, UvOutput};
 
@@ -23,6 +24,7 @@ struct RasterMask {
 #[derive(Clone)]
 struct PlacedChart {
     chart_index: usize,
+    tile_index: usize,
     rotation_rad: f64,
     min_x: f64,
     min_y: f64,
@@ -178,7 +180,7 @@ pub fn pack_charts(
     mesh: &PreparedMesh,
     charts: Vec<ParameterizedChart>,
     config: &UnwrapConfig,
-) -> (UvOutput, f64) {
+) -> (UvOutput, f64, usize) {
     if charts.is_empty() {
         return (
             UvOutput {
@@ -188,18 +190,70 @@ pub fn pack_charts(
                 face_uvs: vec![[0, 0, 0]; mesh.original_faces.len()],
             },
             0.0,
+            1,
         );
     }
 
     let mut base_rotations = Vec::with_capacity(charts.len());
-    let mut total_area_2d = 0.0f64;
+    let mut axis_aligned_flags = Vec::with_capacity(charts.len());
+    let mut obb_extents = Vec::with_capacity(charts.len());
     for chart in &charts {
-        let (angle, _, _) = min_area_box_stats(&chart.uvs);
-        base_rotations.push(angle);
-        total_area_2d += chart.area_3d.max(1e-8);
+        let (angle, box_w, box_h) = min_area_box_stats(&chart.uvs);
+        let area = chart.area_3d.max(1e-8);
+        let bbox_area = (box_w * box_h).max(1e-12);
+        let bbox_fill = (area / bbox_area).clamp(0.0, 1.0);
+        let min_side = box_w.min(box_h);
+        let max_side = box_w.max(box_h);
+        let aspect = if min_side > 1e-8 { max_side / min_side } else { 1.0 };
+
+        let hs_quad_loops = !config.organic_mode
+            && config.use_quad_loops
+            && config.axis_align_rects
+            && !chart.lock_orientation;
+        let dom = if hs_quad_loops && !chart.axis_aligned {
+            dominant_boundary_edge_angle(chart)
+        } else {
+            None
+        };
+
+        let is_axis_aligned = if hs_quad_loops {
+            chart.axis_aligned
+                || (bbox_fill >= 0.65 && aspect >= 1.4)
+                || (aspect >= 2.2 && bbox_fill >= 0.45)
+                || dom.is_some_and(|(_, frac)| frac >= 0.52)
+        } else {
+            !chart.lock_orientation
+                && config.axis_align_rects
+                && (chart.axis_aligned
+                    || (bbox_fill >= 0.78 && aspect >= 1.5)
+                    || (aspect >= 3.0 && bbox_fill >= 0.50))
+        };
+        let base_angle = if chart.lock_orientation || (config.axis_align_rects && chart.axis_aligned) {
+            0.0
+        } else if let Some((dom_angle, _)) = dom.filter(|&(_, frac)| frac >= 0.52) {
+            dom_angle
+        } else {
+            angle
+        };
+        base_rotations.push(base_angle);
+        axis_aligned_flags.push(is_axis_aligned);
+        obb_extents.push((min_side, max_side));
     }
 
-    let mut order: Vec<usize> = (0..charts.len()).collect();
+    let leader_of = if config.stack_repeats && charts.len() > 1 {
+        detect_repeat_leaders(mesh, &charts, &obb_extents)
+    } else {
+        vec![None; charts.len()]
+    };
+
+    let mut total_area_2d = 0.0f64;
+    let mut order: Vec<usize> = Vec::with_capacity(charts.len());
+    for (idx, chart) in charts.iter().enumerate() {
+        if leader_of[idx].is_none() {
+            order.push(idx);
+            total_area_2d += chart.area_3d.max(1e-8);
+        }
+    }
     order.sort_by(|&left_index, &right_index| {
         charts[right_index]
             .area_3d
@@ -207,20 +261,23 @@ pub fn pack_charts(
             .unwrap_or(Ordering::Equal)
     });
 
-    // The board is always 1024 cells wide. `margin_px` is given in texels of `config.resolution`,
-    // so convert it to board cells first: a 4px gutter on a 512px map needs 8 board cells.
-    // At the default 1024 this is the exact half-margin: `2 + 2 = 4px` between islands.
-    // Half-margins above 8 cells are not supported: each cell costs one dilation pass per chart.
-    let margin_cells = config
-        .margin_px
-        .saturating_mul(GRID_SIZE)
-        .div_ceil(config.resolution.max(1));
-    let half_margin = margin_cells.div_ceil(2).clamp(1, 8);
+    // The packer grid is fixed at 1024x1024 cells per tile. Scale `margin_px` from the chosen
+    // `resolution` (up to 8192) into board cells; allow zero margin or up to 16 half-margin cells.
+    let half_margin = if config.margin_px == 0 {
+        0
+    } else {
+        let margin_cells = config
+            .margin_px
+            .saturating_mul(GRID_SIZE)
+            .div_ceil(config.resolution.max(1));
+        margin_cells.div_ceil(2).clamp(1, 16)
+    };
 
-    let theoretical_max_scale = (0.95 / total_area_2d.max(1e-12)).sqrt();
+    let tile_count = config.udim_tiles.clamp(1, 100);
+    let theoretical_max_scale = (0.95 * tile_count as f64 / total_area_2d.max(1e-12)).sqrt();
     let initial_probe = 0.78 * theoretical_max_scale;
     let fast_mode = config.fast_mode;
-    let mut board = BoardState::new();
+    let mut boards: Vec<BoardState> = (0..tile_count).map(|_| BoardState::new()).collect();
     let mut rotated_scratch = Vec::new();
     let mut dilation_scratch = Vec::new();
 
@@ -232,11 +289,12 @@ pub fn pack_charts(
     if let Some(placements) = try_pack_at_scale(
         &charts,
         &base_rotations,
+        &axis_aligned_flags,
         &order,
         initial_probe,
         half_margin,
         fast_mode,
-        &mut board,
+        &mut boards,
         &mut rotated_scratch,
         &mut dilation_scratch,
     ) {
@@ -249,11 +307,12 @@ pub fn pack_charts(
             if let Some(placements) = try_pack_at_scale(
                 &charts,
                 &base_rotations,
+                &axis_aligned_flags,
                 &order,
                 low,
                 half_margin,
                 fast_mode,
-                &mut board,
+                &mut boards,
                 &mut rotated_scratch,
                 &mut dilation_scratch,
             ) {
@@ -272,11 +331,12 @@ pub fn pack_charts(
         if let Some(placements) = try_pack_at_scale(
             &charts,
             &base_rotations,
+            &axis_aligned_flags,
             &order,
             mid,
             half_margin,
             fast_mode,
-            &mut board,
+            &mut boards,
             &mut rotated_scratch,
             &mut dilation_scratch,
         ) {
@@ -290,35 +350,88 @@ pub fn pack_charts(
 
     // No scale fits when there are more charts than the board has room for, or when a chart has
     // no area to size it by. Fall back to one grid cell per chart so the result is still valid.
-    if best_placements.len() != charts.len() {
+    if best_placements.len() != order.len() {
         let (grid_scale, grid_placements) =
-            grid_fallback_placements(&charts, &base_rotations, &mut rotated_scratch);
+            grid_fallback_placements(&charts, &base_rotations, &order, &mut rotated_scratch);
         best_scale = grid_scale;
         best_placements = grid_placements;
     }
 
-    let mut placement_by_chart: Vec<Option<&PlacedChart>> = vec![None; charts.len()];
-    for placed in &best_placements {
-        placement_by_chart[placed.chart_index] = Some(placed);
+    let mut placement_by_chart: Vec<Option<PlacedChart>> = vec![None; charts.len()];
+    let mut tile_used = vec![false; tile_count];
+    for placed in best_placements {
+        let ci = placed.chart_index;
+        if placed.tile_index < tile_used.len() {
+            tile_used[placed.tile_index] = true;
+        }
+        placement_by_chart[ci] = Some(placed);
     }
+
+    // Align congruent repeat charts directly onto their leader's exact packed placement.
+    if config.stack_repeats {
+        let mut leader_pts_scratch = Vec::new();
+        for (dup_idx, leader_opt) in leader_of.iter().enumerate() {
+            let Some(leader_idx) = *leader_opt else {
+                continue;
+            };
+            let Some(leader_placed) = placement_by_chart[leader_idx].clone() else {
+                continue;
+            };
+            let aligned = align_repeat_to_leader(
+                &charts[dup_idx],
+                &charts[leader_idx],
+                &leader_placed,
+                base_rotations[dup_idx],
+                best_scale,
+                &mut rotated_scratch,
+                &mut leader_pts_scratch,
+            );
+            placement_by_chart[dup_idx] = Some(PlacedChart {
+                chart_index: dup_idx,
+                tile_index: leader_placed.tile_index,
+                rotation_rad: aligned.0,
+                min_x: aligned.1,
+                min_y: aligned.2,
+                offset_u: leader_placed.offset_u,
+                offset_v: leader_placed.offset_v,
+            });
+        }
+    }
+
+    let udim_tiles_used = tile_used.iter().filter(|&&used| used).count().max(1);
 
     let mut out_uvs: Vec<[f64; 2]> = Vec::new();
     let mut out_face_uvs: Vec<[usize; 3]> = vec![[0, 0, 0]; mesh.original_faces.len()];
+    let edge_pad = if tile_count > 1 {
+        (half_margin as f64 / GRID_SIZE as f64).max(1e-4).min(0.05)
+    } else {
+        0.0
+    };
 
     for (chart_index, chart) in charts.iter().enumerate() {
-        let Some(placed) = placement_by_chart[chart_index] else {
+        let Some(ref placed) = placement_by_chart[chart_index] else {
             continue;
         };
         let uv_offset = out_uvs.len();
         let cos_a = placed.rotation_rad.cos();
         let sin_a = placed.rotation_rad.sin();
+        let tile_u = if tile_count > 1 {
+            (placed.tile_index % 10) as f64
+        } else {
+            0.0
+        };
+        let tile_v = if tile_count > 1 {
+            (placed.tile_index / 10) as f64
+        } else {
+            0.0
+        };
 
         for &uv_point in &chart.uvs {
             let rot_x = (uv_point[0] * cos_a - uv_point[1] * sin_a) * best_scale;
             let rot_y = (uv_point[0] * sin_a + uv_point[1] * cos_a) * best_scale;
-            let packed_u = (rot_x - placed.min_x + placed.offset_u).clamp(0.0, 1.0);
-            let packed_v = (rot_y - placed.min_y + placed.offset_v).clamp(0.0, 1.0);
-            out_uvs.push([packed_u, packed_v]);
+            let local_u = (rot_x - placed.min_x + placed.offset_u).clamp(edge_pad, 1.0 - edge_pad);
+            let local_v = (rot_y - placed.min_y + placed.offset_v).clamp(edge_pad, 1.0 - edge_pad);
+            out_uvs.push([tile_u + local_u, tile_v + local_v]);
         }
 
         for (&global_face, local_face) in chart
@@ -343,7 +456,8 @@ pub fn pack_charts(
             face_positions: mesh.original_faces.clone(),
             face_uvs: out_face_uvs,
         },
-        total_packed_area,
+        total_packed_area / udim_tiles_used as f64,
+        udim_tiles_used,
     )
 }
 
@@ -355,14 +469,17 @@ pub fn pack_charts(
 fn grid_fallback_placements(
     charts: &[ParameterizedChart],
     base_rotations: &[f64],
+    order: &[usize],
     rotated_scratch: &mut Vec<[f64; 2]>,
 ) -> (f64, Vec<PlacedChart>) {
-    let columns = (charts.len() as f64).sqrt().ceil().max(1.0) as usize;
+    let columns = (order.len() as f64).sqrt().ceil().max(1.0) as usize;
     let cell_size = 1.0 / columns as f64;
     let cell_padding = 0.1 * cell_size;
 
     let mut largest_extent = 0.0f64;
-    for (chart, &rotation) in charts.iter().zip(base_rotations.iter()) {
+    for &chart_index in order {
+        let chart = &charts[chart_index];
+        let rotation = base_rotations[chart_index];
         let (min_x, min_y, max_x, max_y) =
             rotate_and_scale_uvs_into(&chart.uvs, rotation, 1.0, rotated_scratch);
         let extent = (max_x - min_x).max(max_y - min_y);
@@ -376,14 +493,17 @@ fn grid_fallback_placements(
         1.0
     };
 
-    let mut placements = Vec::with_capacity(charts.len());
-    for (chart_index, (chart, &rotation)) in charts.iter().zip(base_rotations.iter()).enumerate() {
+    let mut placements = Vec::with_capacity(order.len());
+    for (slot_idx, &chart_index) in order.iter().enumerate() {
+        let chart = &charts[chart_index];
+        let rotation = base_rotations[chart_index];
         let (min_x, min_y, _, _) =
             rotate_and_scale_uvs_into(&chart.uvs, rotation, scale, rotated_scratch);
-        let column = chart_index % columns;
-        let row = chart_index / columns;
+        let column = slot_idx % columns;
+        let row = slot_idx / columns;
         placements.push(PlacedChart {
             chart_index,
+            tile_index: 0,
             rotation_rad: rotation,
             min_x: if min_x.is_finite() { min_x } else { 0.0 },
             min_y: if min_y.is_finite() { min_y } else { 0.0 },
@@ -392,6 +512,160 @@ fn grid_fallback_placements(
         });
     }
     (scale, placements)
+}
+
+#[derive(Clone, Copy)]
+struct RepeatSignature {
+    tri_count: usize,
+    poly_count: usize,
+    area_3d: f64,
+    perimeter_3d: f64,
+    bbox_extents: [f64; 3],
+    obb_min: f64,
+    obb_max: f64,
+}
+
+fn detect_repeat_leaders(
+    mesh: &PreparedMesh,
+    charts: &[ParameterizedChart],
+    obb_extents: &[(f64, f64)],
+) -> Vec<Option<usize>> {
+    let mut sigs: Vec<Option<RepeatSignature>> = Vec::with_capacity(charts.len());
+    let mut poly_seen: HashSet<u32> = HashSet::default();
+
+    for (idx, chart) in charts.iter().enumerate() {
+        let tri_count = chart.disk.local_faces.len();
+        if tri_count < 4 || chart.area_3d <= 1e-12 || chart.disk.boundary_loop.len() < 3 {
+            sigs.push(None);
+            continue;
+        }
+        poly_seen.clear();
+        for &gf in &chart.disk.global_faces {
+            poly_seen.insert(mesh.face_groups[gf]);
+        }
+        let poly_count = poly_seen.len();
+
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for p in &chart.disk.local_positions {
+            for axis in 0..3 {
+                lo[axis] = lo[axis].min(p[axis]);
+                hi[axis] = hi[axis].max(p[axis]);
+            }
+        }
+        let mut ext = [
+            (hi[0] - lo[0]).max(0.0),
+            (hi[1] - lo[1]).max(0.0),
+            (hi[2] - lo[2]).max(0.0),
+        ];
+        ext.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+
+        let mut perim = 0.0f64;
+        let bnd = &chart.disk.boundary_loop;
+        for k in 0..bnd.len() {
+            let va = bnd[k];
+            let vb = bnd[(k + 1) % bnd.len()];
+            perim += norm_sq3(sub3(
+                chart.disk.local_positions[vb],
+                chart.disk.local_positions[va],
+            ))
+            .sqrt();
+        }
+
+        sigs.push(Some(RepeatSignature {
+            tri_count,
+            poly_count,
+            area_3d: chart.area_3d,
+            perimeter_3d: perim,
+            bbox_extents: ext,
+            obb_min: obb_extents[idx].0,
+            obb_max: obb_extents[idx].1,
+        }));
+    }
+
+    let close_rel = |a: f64, b: f64, rel_tol: f64| -> bool {
+        let denom = a.abs().max(b.abs()).max(1e-8);
+        (a - b).abs() / denom <= rel_tol
+    };
+
+    let mut leader_of = vec![None; charts.len()];
+    let mut leaders: Vec<(usize, RepeatSignature)> = Vec::new();
+    for (idx, sig_opt) in sigs.into_iter().enumerate() {
+        let Some(sig) = sig_opt else {
+            continue;
+        };
+        let matched = leaders.iter().find(|&&(_, lsig)| {
+            lsig.tri_count == sig.tri_count
+                && lsig.poly_count == sig.poly_count
+                && close_rel(lsig.area_3d, sig.area_3d, 0.015)
+                && close_rel(lsig.perimeter_3d, sig.perimeter_3d, 0.020)
+                && close_rel(lsig.bbox_extents[0], sig.bbox_extents[0], 0.025)
+                && close_rel(lsig.bbox_extents[1], sig.bbox_extents[1], 0.025)
+                && close_rel(lsig.bbox_extents[2], sig.bbox_extents[2], 0.025)
+                && close_rel(lsig.obb_min, sig.obb_min, 0.030)
+                && close_rel(lsig.obb_max, sig.obb_max, 0.030)
+        });
+        if let Some(&(leader_idx, _)) = matched {
+            leader_of[idx] = Some(leader_idx);
+        } else {
+            leaders.push((idx, sig));
+        }
+    }
+    leader_of
+}
+
+fn align_repeat_to_leader(
+    dup: &ParameterizedChart,
+    leader: &ParameterizedChart,
+    leader_placed: &PlacedChart,
+    dup_base_angle: f64,
+    scale: f64,
+    dup_scratch: &mut Vec<[f64; 2]>,
+    leader_scratch: &mut Vec<[f64; 2]>,
+) -> (f64, f64, f64) {
+    let (lmin_x, lmin_y, lmax_x, lmax_y) =
+        rotate_and_scale_uvs_into(&leader.uvs, leader_placed.rotation_rad, scale, leader_scratch);
+    let lw = (lmax_x - lmin_x).max(1e-8);
+    let lh = (lmax_y - lmin_y).max(1e-8);
+    for p in leader_scratch.iter_mut() {
+        p[0] -= lmin_x;
+        p[1] -= lmin_y;
+    }
+
+    let step = (leader_scratch.len() / 64).max(1);
+    let mut best: Option<(f64, f64, f64, f64)> = None;
+
+    for &delta in &ANGLES_4 {
+        let rot = dup_base_angle + delta;
+        let (dmin_x, dmin_y, dmax_x, dmax_y) =
+            rotate_and_scale_uvs_into(&dup.uvs, rot, scale, dup_scratch);
+        let dw = (dmax_x - dmin_x).max(1e-8);
+        let dh = (dmax_y - dmin_y).max(1e-8);
+        let dim_err = ((dw - lw).abs() / lw.max(dw)) + ((dh - lh).abs() / lh.max(dh));
+
+        let mut nn_err = 0.0f64;
+        let mut samples = 0usize;
+        for pt in dup_scratch.iter().step_by(step) {
+            let x = pt[0] - dmin_x;
+            let y = pt[1] - dmin_y;
+            let mut min_d2 = f64::INFINITY;
+            for lpt in leader_scratch.iter().step_by(step) {
+                let d2 = (x - lpt[0]).powi(2) + (y - lpt[1]).powi(2);
+                if d2 < min_d2 {
+                    min_d2 = d2;
+                }
+            }
+            nn_err += min_d2;
+            samples += 1;
+        }
+        let score = dim_err * 0.25 + nn_err / samples.max(1) as f64;
+        if best.is_none_or(|b| score < b.0) {
+            best = Some((score, rot, dmin_x, dmin_y));
+        }
+    }
+
+    let (_, rot, min_x, min_y) = best.unwrap_or((0.0, dup_base_angle, 0.0, 0.0));
+    (rot, min_x, min_y)
 }
 
 const ANGLES_8: [f64; 8] = [
@@ -411,26 +685,39 @@ const ANGLES_4: [f64; 4] = [
     3.0 * std::f64::consts::FRAC_PI_2,
 ];
 const ANGLES_2: [f64; 2] = [0.0, std::f64::consts::FRAC_PI_2];
+const ANGLES_LOCKED: [f64; 1] = [0.0];
 
 fn try_pack_at_scale(
     charts: &[ParameterizedChart],
     base_rotations: &[f64],
+    axis_aligned_flags: &[bool],
     order: &[usize],
     scale: f64,
     half_margin: usize,
     fast_mode: bool,
-    board: &mut BoardState,
+    boards: &mut [BoardState],
     rotated_scratch: &mut Vec<[f64; 2]>,
     dilation_scratch: &mut Vec<u64>,
 ) -> Option<Vec<PlacedChart>> {
-    board.reset();
-    let mut placements = Vec::with_capacity(charts.len());
+    for board in boards.iter_mut() {
+        board.reset();
+    }
+    let mut placements = Vec::with_capacity(order.len());
 
     for (rank, &chart_index) in order.iter().enumerate() {
         let chart = &charts[chart_index];
         let base_angle = base_rotations[chart_index];
-        let (angle_offsets, first_fit_only): (&[f64], bool) = if fast_mode {
+        let is_axis_aligned = axis_aligned_flags[chart_index];
+        let (angle_offsets, first_fit_only): (&[f64], bool) = if chart.lock_orientation {
+            (&ANGLES_LOCKED, fast_mode || rank >= 36)
+        } else if fast_mode {
             if rank < 8 {
+                (&ANGLES_4, false)
+            } else {
+                (&ANGLES_2, true)
+            }
+        } else if is_axis_aligned {
+            if rank < 36 {
                 (&ANGLES_4, false)
             } else {
                 (&ANGLES_2, true)
@@ -443,9 +730,10 @@ fn try_pack_at_scale(
             (&ANGLES_2, true)
         };
 
-        let mut best_choice: Option<(usize, usize, usize, f64, f64, f64, RasterMask)> = None;
+        let mut best_choice: Option<(usize, usize, usize, usize, f64, f64, f64, RasterMask)> =
+            None;
 
-        for &delta_angle in angle_offsets {
+        'angle_loop: for &delta_angle in angle_offsets {
             let rotation = base_angle + delta_angle;
             let (min_x, min_y, max_x, max_y) =
                 rotate_and_scale_uvs_into(&chart.uvs, rotation, scale, rotated_scratch);
@@ -467,17 +755,26 @@ fn try_pack_at_scale(
                 dilation_scratch,
             );
 
-            if let Some((gx, gy, cost)) = find_fit(board, &mask, first_fit_only, fast_mode) {
-                if best_choice.as_ref().is_none_or(|best| cost < best.2) {
-                    best_choice = Some((gx, gy, cost, rotation, min_x, min_y, mask));
-                    if first_fit_only {
-                        break;
+            for (tile_idx, board) in boards.iter().enumerate() {
+                if let Some((gx, gy, cost)) = find_fit(board, &mask, first_fit_only, fast_mode) {
+                    if best_choice.as_ref().is_none_or(|best| cost < best.3) {
+                        best_choice =
+                            Some((tile_idx, gx, gy, cost, rotation, min_x, min_y, mask.clone()));
+                        if first_fit_only {
+                            break 'angle_loop;
+                        }
                     }
+                    // For earlier tiles, still check if a clean fit happened on an empty/earlier tile?
+                    // Breaking after finding a fit on tile 0.. avoids scattering small islands unnecessarily
+                    // unless first_fit_only is false? Actually if a tile already has room at low cost,
+                    // checking other tiles gives better tight fill when `first_fit_only == false`, OR
+                    // we add a tiny tile penalty `(tile_idx * 8)` so tiles fill sequentially 1001, 1002...
                 }
             }
         }
 
-        let (gx, gy, _, rotation, min_x, min_y, mask) = best_choice?;
+        let (tile_idx, gx, gy, _, rotation, min_x, min_y, mask) = best_choice?;
+        let board = &mut boards[tile_idx];
         let bucket = size_bucket(mask.width_cells.max(mask.height_cells));
         board.stamp(&mask, gx, gy);
         if bucket < board.size_cursors.len() {
@@ -486,6 +783,7 @@ fn try_pack_at_scale(
 
         placements.push(PlacedChart {
             chart_index,
+            tile_index: tile_idx,
             rotation_rad: rotation,
             min_x,
             min_y,
@@ -888,6 +1186,73 @@ fn rasterize_island_bitset(
         probe_x,
         probe_y,
     }
+}
+
+fn dominant_boundary_edge_angle(chart: &ParameterizedChart) -> Option<(f64, f64)> {
+    let bnd = &chart.disk.boundary_loop;
+    if bnd.len() < 3 {
+        return None;
+    }
+    const BINS: usize = 180;
+    const QUARTER_TURN: f64 = std::f64::consts::FRAC_PI_2;
+    let mut hist = [0.0f64; BINS];
+    let mut edges_info: Vec<(f64, f64)> = Vec::with_capacity(bnd.len());
+    let mut total_bnd_len = 0.0f64;
+
+    for k in 0..bnd.len() {
+        let p0 = chart.uvs[bnd[k]];
+        let p1 = chart.uvs[bnd[(k + 1) % bnd.len()]];
+        let dx = p1[0] - p0[0];
+        let dy = p1[1] - p0[1];
+        let len = (dx * dx + dy * dy).sqrt();
+        if len <= 1e-9 || !len.is_finite() {
+            continue;
+        }
+        let theta = dy.atan2(dx).rem_euclid(QUARTER_TURN);
+        let bin = ((theta / QUARTER_TURN) * BINS as f64).floor() as usize % BINS;
+        hist[bin] += len;
+        total_bnd_len += len;
+        edges_info.push((theta, len));
+    }
+    if total_bnd_len <= 1e-9 || edges_info.is_empty() {
+        return None;
+    }
+
+    let mut best_bin = 0usize;
+    let mut peak_len = -1.0f64;
+    for b in 0..BINS {
+        let mut window = 0.0f64;
+        for d in -2isize..=2isize {
+            let idx = (b + BINS).wrapping_add_signed(d) % BINS;
+            window += hist[idx];
+        }
+        if window > peak_len {
+            peak_len = window;
+            best_bin = b;
+        }
+    }
+
+    let bin_center = (best_bin as f64 + 0.5) * (QUARTER_TURN / BINS as f64);
+    let tol_rad = 2.5f64.to_radians();
+    let mut sum_cos = 0.0f64;
+    let mut sum_sin = 0.0f64;
+    for &(theta, len) in &edges_info {
+        let mut diff = (theta - bin_center).rem_euclid(QUARTER_TURN);
+        if diff > 0.5 * QUARTER_TURN {
+            diff -= QUARTER_TURN;
+        }
+        if diff.abs() <= tol_rad {
+            let a4 = 4.0 * theta;
+            sum_cos += len * a4.cos();
+            sum_sin += len * a4.sin();
+        }
+    }
+    if sum_cos * sum_cos + sum_sin * sum_sin <= 1e-20 {
+        return None;
+    }
+    let avg_theta = sum_sin.atan2(sum_cos).rem_euclid(std::f64::consts::TAU) * 0.25;
+    let frac = (peak_len / total_bnd_len).clamp(0.0, 1.0);
+    Some((-avg_theta, frac))
 }
 
 pub fn min_area_box_stats(uvs: &[[f64; 2]]) -> (f64, f64, f64) {

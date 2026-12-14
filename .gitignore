@@ -12,3 +12,8 @@ out/xatlas/
 out/seam-uv/
 out/foil/
 out/qa/
+
+# Local Blender benchmark scenes and packaged extension archives
+*.blend
+*.blend1
+*.zip

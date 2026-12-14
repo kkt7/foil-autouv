@@ -117,6 +117,36 @@ The run prints one row for each mesh and writes `results/my_run.json`.
 4. Flatten each chart with SLIM, which keeps stretch low. If a chart overlaps itself or stretches too much, `foil` splits it and flattens the halves.
 5. Pack the charts. `foil` tries up to 8 rotations for each chart on a 1024 by 1024 grid. It keeps the tightest fit.
 
+## Blender Extension (AutoUV)
+
+This fork extends `crates/foil-core` and adds a C-ABI native library (`crates/foil-ffi`) plus a Blender 4.2+ Extension (`blender_addon/`, packaged as `AutoUV`).
+
+### Key Upgrades
+- **Solver (`crates/foil-core`)**: Organic quad-loop & anatomical branch segmentation (`organic.rs`), shared quad-loop topology routing & coaxial tube merging (`quad_loops.rs`), bevel-aware hard-surface cap separation, quad-strip rectification, island-count control (`min_island_faces`, `target_islands`, `join_islands`, `seam_bias`), X-symmetry seam bias, up to 8K resolution margin scaling, and UDIM tile packing (`FILL_TILES`, `BY_MATERIAL`, `BY_OBJECT`).
+- **Native FFI (`crates/foil-ffi`)**: C-ABI `cdylib` (`foil_ffi.dll` / `.so` / `.dylib`) called via Python `ctypes` with `numpy`.
+- **Blender Addon (`blender_addon/`)**:
+  - **Organic**, **Hard Surface**, and **Classic (Legacy)** unwrap modes plus fast **Preview Seams**.
+  - **Pick Islands On Model** modal in the 3D Viewport with **Join Selected**, **Split Selected** (best-split solver), and **Straighten Selected**.
+  - **3D UV Edit Mode** with UV-only `G`/`R`/`S` transforms + proportional editing, 3D tangent-plane transform gizmos, and **Grab / Relax / Pinch / Expand** 3D UV sculpt brushes.
+  - UV checker toggle, distortion overlay, island parts overlay, and UDIM tile support.
+
+### Build & Test the Blender Extension
+
+1. Build the native FFI library and copy it into `blender_addon/bin/` (Windows PowerShell):
+   ```powershell
+   cargo build --release -p foil-ffi
+   Copy-Item target\release\foil_ffi.dll blender_addon\bin\foil_ffi.dll -Force
+   ```
+   (On Linux/macOS, copy `libfoil_ffi.so` / `libfoil_ffi.dylib` into `blender_addon/bin/`.)
+2. Run the headless Blender verification suite:
+   ```powershell
+   blender --background --python blender_addon/tests/test_unwrap.py
+   ```
+3. Package the Blender extension:
+   ```powershell
+   blender --command extension build --source-dir blender_addon --output-filepath AUTOUV.zip
+   ```
+
 ## Repository layout
 
 | Path | Contents |
@@ -124,6 +154,8 @@ The run prints one row for each mesh and writes `results/my_run.json`.
 | `crates/foil-core` | The library. It has no `unsafe` code. |
 | `crates/foil-cli` | The `foil` command line tool. |
 | `crates/foil-wasm` | The WebAssembly bindings. |
+| `crates/foil-ffi` | C-ABI dynamic library (`cdylib`) for Python/Blender integration. |
+| `blender_addon/` | `AutoUV` Blender 4.2+ Extension (UI, operators, 3D UV edit/sculpt, tests). |
 | `wasm/foil.mjs` | The JavaScript loader for browsers and Node. |
 | `bench/` | The benchmark runner, the metrics and the picture renderer. |
 | `results/` | One JSON report for each release and for the `xatlas` baseline. |

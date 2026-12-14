@@ -238,6 +238,118 @@ impl TriangleBvh {
         }
         false
     }
+
+    pub fn closest_hit_distance(
+        &self,
+        origin: [f32; 3],
+        direction: [f32; 3],
+        t_min: f32,
+        t_max: f32,
+    ) -> Option<f32> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let inv_direction = [
+            if direction[0].abs() > 1e-8 {
+                1.0 / direction[0]
+            } else {
+                1e8_f32.copysign(direction[0])
+            },
+            if direction[1].abs() > 1e-8 {
+                1.0 / direction[1]
+            } else {
+                1e8_f32.copysign(direction[1])
+            },
+            if direction[2].abs() > 1e-8 {
+                1.0 / direction[2]
+            } else {
+                1e8_f32.copysign(direction[2])
+            },
+        ];
+
+        let root = &self.nodes[0];
+        let mut best_t = t_max;
+        let mut found = false;
+        if ray_hits_aabb_dist(origin, inv_direction, root.bounds_min, root.bounds_max, t_min, best_t)
+            .is_none()
+        {
+            return None;
+        }
+
+        let mut stack = [(0usize, t_min); 64];
+        let mut stack_depth = 1usize;
+        stack[0] = (0, t_min);
+
+        while stack_depth > 0 {
+            stack_depth -= 1;
+            let (node_idx, node_t) = stack[stack_depth];
+            if node_t >= best_t {
+                continue;
+            }
+            let node = &self.nodes[node_idx];
+            if node.count > 0 {
+                let start = node.start as usize;
+                let end = start + node.count as usize;
+                for triangle in &self.triangles[start..end] {
+                    if let Some(hit_t) =
+                        ray_triangle_hit_t(origin, direction, *triangle, t_min, best_t)
+                    {
+                        if hit_t < best_t {
+                            best_t = hit_t;
+                            found = true;
+                        }
+                    }
+                }
+            } else if stack_depth + 2 <= stack.len() {
+                let left_index = node.left as usize;
+                let right_index = node.right as usize;
+                let left_node = &self.nodes[left_index];
+                let right_node = &self.nodes[right_index];
+                let left_t = ray_hits_aabb_dist(
+                    origin,
+                    inv_direction,
+                    left_node.bounds_min,
+                    left_node.bounds_max,
+                    t_min,
+                    best_t,
+                );
+                let right_t = ray_hits_aabb_dist(
+                    origin,
+                    inv_direction,
+                    right_node.bounds_min,
+                    right_node.bounds_max,
+                    t_min,
+                    best_t,
+                );
+                match (left_t, right_t) {
+                    (Some(dist_left), Some(dist_right)) => {
+                        if dist_left <= dist_right {
+                            stack[stack_depth] = (right_index, dist_right);
+                            stack[stack_depth + 1] = (left_index, dist_left);
+                        } else {
+                            stack[stack_depth] = (left_index, dist_left);
+                            stack[stack_depth + 1] = (right_index, dist_right);
+                        }
+                        stack_depth += 2;
+                    }
+                    (Some(dl), None) => {
+                        stack[stack_depth] = (left_index, dl);
+                        stack_depth += 1;
+                    }
+                    (None, Some(dr)) => {
+                        stack[stack_depth] = (right_index, dr);
+                        stack_depth += 1;
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+        if found {
+            Some(best_t)
+        } else {
+            None
+        }
+    }
 }
 
 #[inline]
@@ -301,22 +413,37 @@ fn ray_hits_triangle_f32(
     t_min: f32,
     t_max: f32,
 ) -> bool {
+    ray_triangle_hit_t(origin, direction, triangle, t_min, t_max).is_some()
+}
+
+#[inline]
+fn ray_triangle_hit_t(
+    origin: [f32; 3],
+    direction: [f32; 3],
+    triangle: BvhTriangle,
+    t_min: f32,
+    t_max: f32,
+) -> Option<f32> {
     let p_vec = cross3_f32(direction, triangle.edge_ac);
     let determinant = dot3_f32(triangle.edge_ab, p_vec);
     if determinant.abs() < 1e-8 {
-        return false;
+        return None;
     }
     let inv_det = 1.0 / determinant;
     let t_vec = sub3_f32(origin, triangle.vertex_a);
     let bary_u = dot3_f32(t_vec, p_vec) * inv_det;
     if !(0.0..=1.0).contains(&bary_u) {
-        return false;
+        return None;
     }
     let q_vec = cross3_f32(t_vec, triangle.edge_ab);
     let bary_v = dot3_f32(direction, q_vec) * inv_det;
     if bary_v < 0.0 || bary_u + bary_v > 1.0 {
-        return false;
+        return None;
     }
     let hit_t = dot3_f32(triangle.edge_ac, q_vec) * inv_det;
-    hit_t > t_min && hit_t < t_max
+    if hit_t > t_min && hit_t < t_max {
+        Some(hit_t)
+    } else {
+        None
+    }
 }

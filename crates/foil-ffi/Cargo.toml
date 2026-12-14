@@ -1,0 +1,12 @@
+[package]
+name = "foil-ffi"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "C-ABI FFI bindings to foil-core for native integrations (e.g., Blender)"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+foil-core = { path = "../foil-core" }

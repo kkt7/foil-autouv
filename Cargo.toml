@@ -4,6 +4,7 @@ members = [
     "crates/foil-core",
     "crates/foil-cli",
     "crates/foil-wasm",
+    "crates/foil-ffi",
 ]
 
 [profile.release]

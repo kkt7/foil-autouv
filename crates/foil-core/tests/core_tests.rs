@@ -542,3 +542,1073 @@ fn stacked_copies_of_one_face_unwrap_without_pairing() {
     assert_eq!(stats.chart_count, copy_count);
     assert_eq!(uv_output.face_uvs.len(), copy_count);
 }
+
+#[test]
+fn curved_quad_strip_rectifies_to_axis_aligned_rectangle() {
+    let cols = 16usize;
+    let rows = 2usize;
+    let mut positions = Vec::new();
+    let radius = 1.0f64;
+    let arc_angle = 1.15 * std::f64::consts::PI;
+    for row_j in 0..=rows {
+        let z = (row_j as f64) * 0.25;
+        for col_i in 0..=cols {
+            let theta = arc_angle * (col_i as f64) / (cols as f64);
+            // Slightly tapered/curved strip to test rectification and aspect ratio.
+            let r = radius + 0.04 * (row_j as f64);
+            positions.push([r * theta.cos(), r * theta.sin(), z]);
+        }
+    }
+
+    let stride = cols + 1;
+    let mut faces = Vec::new();
+    let mut face_groups = Vec::new();
+    let mut gid = 0u32;
+    for row_j in 0..rows {
+        for col_i in 0..cols {
+            let v00 = row_j * stride + col_i;
+            let v10 = v00 + 1;
+            let v01 = (row_j + 1) * stride + col_i;
+            let v11 = v01 + 1;
+            faces.push([v00, v10, v11]);
+            faces.push([v00, v11, v01]);
+            face_groups.push(gid);
+            face_groups.push(gid);
+            gid += 1;
+        }
+    }
+
+    let mesh = MeshInput {
+        positions,
+        faces,
+        forced_seams: Vec::new(),
+        face_groups,
+    };
+    let config = UnwrapConfig {
+        straighten_strips: true,
+        ..UnwrapConfig::default()
+    };
+    let (out, stats) = unwrap_and_pack(&mesh, &config).expect("quad strip should unwrap");
+    assert_eq!(stats.chart_count, 1, "expected a single continuous quad strip chart");
+    assert!(
+        stats.rectified_chart_count >= 1,
+        "expected quad strip to be rectified"
+    );
+    assert_uvs_finite_and_in_unit_square(&out.uvs);
+
+    // Every quad boundary edge (non-diagonal edges within each quad group) must be axis-aligned.
+    for quad_idx in 0..(rows * cols) {
+        let t0 = out.face_uvs[quad_idx * 2];
+        let t1 = out.face_uvs[quad_idx * 2 + 1];
+        // Quads were triangulated as [v00, v10, v11] and [v00, v11, v01].
+        let q_verts = [t0[0], t0[1], t0[2], t1[2]];
+        for e in 0..4 {
+            let a = out.uvs[q_verts[e]];
+            let b = out.uvs[q_verts[(e + 1) % 4]];
+            let du = (a[0] - b[0]).abs();
+            let dv = (a[1] - b[1]).abs();
+            assert!(
+                du < 1e-5 || dv < 1e-5,
+                "quad {quad_idx} edge {e} is not axis-aligned: du={du:.6}, dv={dv:.6}"
+            );
+        }
+    }
+}
+
+#[test]
+fn beveled_capped_cylinder_separates_cap_and_unrolls_wall() {
+    let seg = 20usize;
+    let mut profile: Vec<(f64, f64)> = vec![
+        (0.25, 0.0),
+        (0.55, 0.0),
+        (0.80, 0.0),
+    ];
+    let mut r = 0.80f64;
+    let mut z = 0.0f64;
+    for angle_deg in [22.5f64, 45.0, 67.5] {
+        let a = angle_deg.to_radians();
+        r += 0.12 * a.cos();
+        z += 0.12 * a.sin();
+        profile.push((r, z));
+    }
+    let wall_top = 2.0f64;
+    let wall_rings = 6usize;
+    for step in 1..=wall_rings {
+        let wz = z + (wall_top - z) * (step as f64) / (wall_rings as f64);
+        profile.push((r, wz));
+    }
+
+    let mut positions = Vec::new();
+    let center_idx = 0usize;
+    positions.push([0.0, 0.0, 0.0]);
+    for &(pr, pz) in &profile {
+        for s in 0..seg {
+            let theta = 2.0 * std::f64::consts::PI * (s as f64) / (seg as f64);
+            positions.push([pr * theta.cos(), pr * theta.sin(), pz]);
+        }
+    }
+
+    let mut faces = Vec::new();
+    let mut face_groups = Vec::new();
+    let mut gid = 0u32;
+
+    // Bottom center triangle fan (outward normal = -Z).
+    for s in 0..seg {
+        let next_s = (s + 1) % seg;
+        faces.push([center_idx, 1 + next_s, 1 + s]);
+        face_groups.push(gid);
+        gid += 1;
+    }
+
+    // Quad rings from inner cap -> bevel -> cylinder wall.
+    for ring_i in 0..(profile.len() - 1) {
+        let base_a = 1 + ring_i * seg;
+        let base_b = 1 + (ring_i + 1) * seg;
+        for s in 0..seg {
+            let next_s = (s + 1) % seg;
+            let a = base_a + s;
+            let b = base_a + next_s;
+            let c = base_b + next_s;
+            let d = base_b + s;
+            faces.push([a, b, c]);
+            faces.push([a, c, d]);
+            face_groups.push(gid);
+            face_groups.push(gid);
+            gid += 1;
+        }
+    }
+
+    let mesh = MeshInput {
+        positions,
+        faces,
+        forced_seams: Vec::new(),
+        face_groups,
+    };
+    let (out, stats) =
+        unwrap_and_pack(&mesh, &UnwrapConfig::default()).expect("beveled cup cylinder unwraps");
+    assert!(
+        stats.bevel_caps_split >= 1,
+        "expected beveled cap split, got {}",
+        stats.bevel_caps_split
+    );
+    assert_eq!(
+        stats.chart_count, 2,
+        "expected separated bottom cap + unrolled wall (2 charts), got {}",
+        stats.chart_count
+    );
+    assert!(
+        stats.rectified_chart_count >= 1,
+        "expected unrolled wall to rectify, got {}",
+        stats.rectified_chart_count
+    );
+    assert_uvs_finite_and_in_unit_square(&out.uvs);
+    for tri in &out.face_uvs {
+        let area = signed_area_2d(out.uvs[tri[0]], out.uvs[tri[1]], out.uvs[tri[2]]);
+        assert!(area > 1e-12, "flipped triangle on beveled cylinder: area={area}");
+    }
+}
+
+#[test]
+fn quad_dominant_strip_with_end_tris_rectifies() {
+    let cols = 12usize;
+    let mut positions = Vec::new();
+    let radius = 1.0f64;
+    let arc = 0.85 * std::f64::consts::PI;
+    for row in 0..=1 {
+        let z = row as f64 * 0.30;
+        for col in 0..=cols {
+            let theta = arc * (col as f64) / (cols as f64);
+            positions.push([radius * theta.cos(), radius * theta.sin(), z]);
+        }
+    }
+    let left_tip_idx = positions.len();
+    positions.push([radius * (-0.15f64).cos(), radius * (-0.15f64).sin(), 0.15]);
+    let right_tip_idx = positions.len();
+    let right_theta = arc + 0.15;
+    positions.push([radius * right_theta.cos(), radius * right_theta.sin(), 0.15]);
+
+    let stride = cols + 1;
+    let mut faces = Vec::new();
+    let mut face_groups = Vec::new();
+    let mut gid = 0u32;
+    for col in 0..cols {
+        let v00 = col;
+        let v10 = col + 1;
+        let v01 = stride + col;
+        let v11 = v01 + 1;
+        faces.push([v00, v10, v11]);
+        faces.push([v00, v11, v01]);
+        face_groups.push(gid);
+        face_groups.push(gid);
+        gid += 1;
+    }
+    // Two end-cap triangles sharing left edge (v_top=stride, v_bot=0) and right edge (v_bot=cols, v_top=stride+cols)
+    faces.push([0, stride, left_tip_idx]);
+    face_groups.push(gid);
+    gid += 1;
+    faces.push([stride + cols, cols, right_tip_idx]);
+    face_groups.push(gid);
+
+    let mesh = MeshInput {
+        positions,
+        faces,
+        forced_seams: Vec::new(),
+        face_groups,
+    };
+    let config = UnwrapConfig {
+        straighten_strips: true,
+        straighten_tolerance: 3.5,
+        ..UnwrapConfig::default()
+    };
+    let (out, stats) = unwrap_and_pack(&mesh, &config).expect("quad-dominant strip unwraps");
+    assert_eq!(stats.chart_count, 1);
+    assert!(
+        stats.rectified_chart_count >= 1,
+        "expected quad-dominant strip with end tris to rectify"
+    );
+    assert_uvs_finite_and_in_unit_square(&out.uvs);
+    for tri in &out.face_uvs {
+        let area = signed_area_2d(out.uvs[tri[0]], out.uvs[tri[1]], out.uvs[tri[2]]);
+        assert!(area > 1e-12, "flipped triangle in quad-dominant strip: area={area}");
+    }
+}
+
+#[test]
+fn symmetry_x_places_seam_on_mirror_plane() {
+    // Smooth elliptic cylinder symmetric across X = 0 (seam naturally prefers X=0 mirror plane).
+    let seg = 16usize;
+    let rings = 6usize;
+    let mut positions = Vec::new();
+    for r_idx in 0..=rings {
+        let z = r_idx as f64 * 0.3;
+        for s in 0..seg {
+            let theta = 2.0 * std::f64::consts::PI * (s as f64) / (seg as f64);
+            // Offset centroid slightly along +Y to check local X=0 handling cleanly.
+            positions.push([0.8 * theta.sin(), 2.0 + 0.8 * theta.cos(), z]);
+        }
+    }
+    let mut faces = Vec::new();
+    let mut face_groups = Vec::new();
+    let mut gid = 0u32;
+    for r_idx in 0..rings {
+        let base_a = r_idx * seg;
+        let base_b = (r_idx + 1) * seg;
+        for s in 0..seg {
+            let next_s = (s + 1) % seg;
+            let a = base_a + s;
+            let b = base_a + next_s;
+            let c = base_b + next_s;
+            let d = base_b + s;
+            faces.push([a, b, c]);
+            faces.push([a, c, d]);
+            face_groups.push(gid);
+            face_groups.push(gid);
+            gid += 1;
+        }
+    }
+    let mesh = MeshInput {
+        positions: positions.clone(),
+        faces: faces.clone(),
+        forced_seams: Vec::new(),
+        face_groups,
+    };
+    let config = UnwrapConfig {
+        symmetry_x: true,
+        ..UnwrapConfig::default()
+    };
+    let (out, stats) = unwrap_and_pack(&mesh, &config).expect("symmetric cylinder unwraps");
+    assert_eq!(stats.chart_count, 1);
+
+    // Check which longitudinal edge (connecting ring 0..rings) was cut into duplicated UVs.
+    let mut split_x0_edges = 0usize;
+    for tri_i in 0..out.face_positions.len() {
+        let fp = out.face_positions[tri_i];
+        let fu = out.face_uvs[tri_i];
+        let _ = (fp, fu);
+    }
+    // Map undirected edge (orig va, orig vb) -> list of UV pairs per triangle
+    let mut edge_uvs: std::collections::HashMap<(usize, usize), Vec<([f64; 2], [f64; 2])>> =
+        std::collections::HashMap::new();
+    for tri_i in 0..faces.len() {
+        let fp = out.face_positions[tri_i];
+        let fu = out.face_uvs[tri_i];
+        for c in 0..3 {
+            let va = fp[c];
+            let vb = fp[(c + 1) % 3];
+            let ua = out.uvs[fu[c]];
+            let ub = out.uvs[fu[(c + 1) % 3]];
+            let (key, pair) = if va < vb { ((va, vb), (ua, ub)) } else { ((vb, va), (ub, ua)) };
+            edge_uvs.entry(key).or_default().push(pair);
+        }
+    }
+    for ((va, vb), pairs) in edge_uvs {
+        if pairs.len() == 2 {
+            let d0 = ((pairs[0].0[0] - pairs[1].0[0]).powi(2)
+                + (pairs[0].0[1] - pairs[1].0[1]).powi(2))
+            .sqrt();
+            if d0 > 1e-4 && positions[va][0].abs() < 1e-6 && positions[vb][0].abs() < 1e-6 {
+                split_x0_edges += 1;
+            }
+        }
+    }
+    assert!(
+        split_x0_edges >= rings,
+        "expected symmetry_x=true to place longitudinal seam on X=0 plane, found {split_x0_edges} split edges"
+    );
+}
+
+#[test]
+fn resolution_8k_margin_scaling() {
+    let at_8k = UnwrapConfig {
+        margin_px: 64,
+        resolution: 8192,
+        ..UnwrapConfig::default()
+    };
+    let at_1k = UnwrapConfig {
+        margin_px: 8,
+        resolution: 1024,
+        ..UnwrapConfig::default()
+    };
+    let (uv_8k, _) = unwrap_and_pack(&cube_mesh(), &at_8k).unwrap();
+    let (uv_1k, _) = unwrap_and_pack(&cube_mesh(), &at_1k).unwrap();
+    assert_eq!(uv_8k.uvs, uv_1k.uvs);
+
+    let zero_margin = UnwrapConfig {
+        margin_px: 0,
+        resolution: 8192,
+        ..UnwrapConfig::default()
+    };
+    let (uv_zero, _) = unwrap_and_pack(&cube_mesh(), &zero_margin).unwrap();
+    assert_ne!(uv_zero.uvs, uv_8k.uvs);
+}
+
+#[test]
+fn udim_two_tile_packing_spans_tiles_without_bleed() {
+    let mut mesh = cube_mesh();
+    // Create 8 disconnected flat quads so multi-tile packing naturally spreads across tiles.
+    let mut positions = Vec::new();
+    let mut faces = Vec::new();
+    let mut face_groups = Vec::new();
+    for q in 0..8usize {
+        let ox = (q as f64) * 3.0;
+        let base = q * 4;
+        positions.push([ox, 0.0, 0.0]);
+        positions.push([ox + 1.0, 0.0, 0.0]);
+        positions.push([ox + 1.0, 1.0, 0.0]);
+        positions.push([ox, 1.0, 0.0]);
+        faces.push([base, base + 1, base + 2]);
+        faces.push([base, base + 2, base + 3]);
+        face_groups.push(q as u32);
+        face_groups.push(q as u32);
+    }
+    let _ = &mut mesh;
+    let multi_quad = MeshInput {
+        positions,
+        faces,
+        forced_seams: Vec::new(),
+        face_groups,
+    };
+    let config = UnwrapConfig {
+        udim_tiles: 2,
+        margin_px: 16,
+        resolution: 1024,
+        ..UnwrapConfig::default()
+    };
+    let (out, stats) = unwrap_and_pack(&multi_quad, &config).expect("2-tile UDIM unwrap succeeds");
+    assert_eq!(stats.udim_tiles_used, 2, "expected both UDIM tiles 1001 and 1002 used");
+
+    let mut in_tile_0 = 0usize;
+    let mut in_tile_1 = 0usize;
+    for tri in &out.face_uvs {
+        let us = [out.uvs[tri[0]][0], out.uvs[tri[1]][0], out.uvs[tri[2]][0]];
+        let vs = [out.uvs[tri[0]][1], out.uvs[tri[1]][1], out.uvs[tri[2]][1]];
+        assert!(vs.iter().all(|&v| v > 0.0 && v < 1.0), "V out of tile 0..1: {vs:?}");
+        if us.iter().all(|&u| u > 0.0 && u < 1.0) {
+            in_tile_0 += 1;
+        } else if us.iter().all(|&u| u > 1.0 && u < 2.0) {
+            in_tile_1 += 1;
+        } else {
+            panic!("triangle bleeds across UDIM tile boundary: u={us:?}");
+        }
+    }
+    assert!(in_tile_0 > 0 && in_tile_1 > 0, "expected faces in both UDIM tiles");
+}
+
+#[test]
+fn min_island_faces_and_target_islands_eliminate_confetti() {
+    // Displaced bumpy UV sphere (~24x16 quads) that induces localized high curvature ridges.
+    let lon_steps = 24usize;
+    let lat_steps = 14usize;
+    let mut positions = Vec::new();
+    let mut faces = Vec::new();
+    let mut face_groups = Vec::new();
+
+    for lat in 0..=lat_steps {
+        let phi = std::f64::consts::PI * (0.08 + 0.84 * (lat as f64) / (lat_steps as f64));
+        for lon in 0..lon_steps {
+            let theta = 2.0 * std::f64::consts::PI * (lon as f64) / (lon_steps as f64);
+            let bump = 1.0
+                + 0.22 * (4.0 * theta).sin() * (3.0 * phi).sin()
+                + 0.14 * (6.0 * theta + 2.0 * phi).cos();
+            let r = bump;
+            positions.push([
+                r * phi.sin() * theta.cos(),
+                r * phi.sin() * theta.sin(),
+                r * phi.cos(),
+            ]);
+        }
+    }
+
+    let mut gid = 0u32;
+    for lat in 0..lat_steps {
+        let row_a = lat * lon_steps;
+        let row_b = (lat + 1) * lon_steps;
+        for lon in 0..lon_steps {
+            let nlon = (lon + 1) % lon_steps;
+            let a = row_a + lon;
+            let b = row_a + nlon;
+            let c = row_b + nlon;
+            let d = row_b + lon;
+            faces.push([a, b, c]);
+            faces.push([a, c, d]);
+            face_groups.push(gid);
+            face_groups.push(gid);
+            gid += 1;
+        }
+    }
+
+    let mesh = MeshInput {
+        positions,
+        faces,
+        forced_seams: Vec::new(),
+        face_groups: face_groups.clone(),
+    };
+
+    let cfg = UnwrapConfig {
+        min_island_faces: 6,
+        target_islands: 6,
+        join_islands: 0.45,
+        seam_bias: 2,
+        ..UnwrapConfig::default()
+    };
+    let (out, stats) = unwrap_and_pack(&mesh, &cfg).expect("displaced bumpy sphere unwraps");
+    assert_uvs_finite_and_in_unit_square(&out.uvs);
+
+    // Count connected UV islands in quad groups
+    let mut edge_tris: std::collections::HashMap<(usize, usize), Vec<usize>> =
+        std::collections::HashMap::new();
+    for (ti, tri) in out.face_positions.iter().enumerate() {
+        for c in 0..3 {
+            let a = tri[c];
+            let b = tri[(c + 1) % 3];
+            let key = if a < b { (a, b) } else { (b, a) };
+            edge_tris.entry(key).or_default().push(ti);
+        }
+    }
+    let mut vis = vec![false; out.face_uvs.len()];
+    let mut q = std::collections::VecDeque::new();
+    let mut island_poly_counts = Vec::new();
+    for seed in 0..vis.len() {
+        if vis[seed] {
+            continue;
+        }
+        vis[seed] = true;
+        q.push_back(seed);
+        let mut polys = std::collections::HashSet::new();
+        while let Some(fi) = q.pop_front() {
+            polys.insert(face_groups[fi]);
+            let fp = out.face_positions[fi];
+            let fu = out.face_uvs[fi];
+            for c in 0..3 {
+                let va = fp[c];
+                let vb = fp[(c + 1) % 3];
+                let key = if va < vb { (va, vb) } else { (vb, va) };
+                if let Some(nbrs) = edge_tris.get(&key) {
+                    for &nf in nbrs {
+                        if vis[nf] {
+                            continue;
+                        }
+                        let nfp = out.face_positions[nf];
+                        let nfu = out.face_uvs[nf];
+                        let find_uv = |v: usize| -> Option<[f64; 2]> {
+                            for k in 0..3 {
+                                if nfp[k] == v {
+                                    return Some(out.uvs[nfu[k]]);
+                                }
+                            }
+                            None
+                        };
+                        if let (Some(nua), Some(nub)) = (find_uv(va), find_uv(vb)) {
+                            let ua = out.uvs[fu[c]];
+                            let ub = out.uvs[fu[(c + 1) % 3]];
+                            if ((ua[0] - nua[0]).powi(2) + (ua[1] - nua[1]).powi(2)) < 1e-8
+                                && ((ub[0] - nub[0]).powi(2) + (ub[1] - nub[1]).powi(2)) < 1e-8
+                            {
+                                vis[nf] = true;
+                                q.push_back(nf);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        island_poly_counts.push(polys.len());
+    }
+
+    let sub_4 = island_poly_counts.iter().filter(|&&c| c < 4).count();
+    assert_eq!(sub_4, 0, "expected 0 sub-4-quad shards, got {:?}", island_poly_counts);
+    assert!(
+        stats.chart_count <= 8,
+        "expected target_islands=6 to keep charts <= 8, got {}",
+        stats.chart_count
+    );
+}
+
+#[test]
+fn orient_uvs_aligns_world_z_with_v() {
+    // Vertical quad strip facing +Y with +Z up.
+    let mut positions = Vec::new();
+    let mut faces = Vec::new();
+    let mut face_groups = Vec::new();
+    let cols = 6usize;
+    for r in 0..=1 {
+        let z = r as f64 * 1.0;
+        for c in 0..=cols {
+            let x = c as f64 * 0.5;
+            positions.push([x, 0.0, z]);
+        }
+    }
+    let stride = cols + 1;
+    for c in 0..cols {
+        let v00 = c;
+        let v10 = c + 1;
+        let v01 = stride + c;
+        let v11 = v01 + 1;
+        faces.push([v00, v10, v11]);
+        faces.push([v00, v11, v01]);
+        face_groups.push(c as u32);
+        face_groups.push(c as u32);
+    }
+
+    let mesh = MeshInput {
+        positions: positions.clone(),
+        faces,
+        forced_seams: Vec::new(),
+        face_groups,
+    };
+    let config = UnwrapConfig {
+        orient_uvs: true,
+        straighten_strips: false,
+        ..UnwrapConfig::default()
+    };
+    let (out, _) = unwrap_and_pack(&mesh, &config).expect("orient_uvs strip unwraps");
+
+    // Vertical edges connecting z=0 to z=1 (ignoring diagonal edges) should point strictly toward +V.
+    let mut du_sum = 0.0f64;
+    let mut dv_sum = 0.0f64;
+    for (ti, fu) in out.face_uvs.iter().enumerate() {
+        let fp = out.face_positions[ti];
+        for c in 0..3 {
+            let va = fp[c];
+            let vb = fp[(c + 1) % 3];
+            let dx = (positions[vb][0] - positions[va][0]).abs();
+            let dz = positions[vb][2] - positions[va][2];
+            if dx < 1e-6 && dz > 0.5 {
+                let ua = out.uvs[fu[c]];
+                let ub = out.uvs[fu[(c + 1) % 3]];
+                du_sum += (ub[0] - ua[0]).abs();
+                dv_sum += ub[1] - ua[1];
+            }
+        }
+    }
+    assert!(
+        dv_sum > 0.1 && du_sum < 1e-4,
+        "expected world +Z vertical edges to align with +V: du_sum={du_sum:.6}, dv_sum={dv_sum:.4}"
+    );
+}
+
+#[test]
+fn stack_repeats_packs_congruent_duplicates_together() {
+    // Build 4 identical disconnected 2x2 curved patches translated apart.
+    let mut positions = Vec::new();
+    let mut faces = Vec::new();
+    let mut face_groups = Vec::new();
+    let mut gid = 0u32;
+
+    for copy_idx in 0..4usize {
+        let ox = copy_idx as f64 * 4.0;
+        let base_v = positions.len();
+        for j in 0..=2 {
+            for i in 0..=2 {
+                let x = ox + i as f64 * 0.6;
+                let y = j as f64 * 0.6;
+                let z = 0.08 * ((i as f64 - 1.0).powi(2) + (j as f64 - 1.0).powi(2));
+                positions.push([x, y, z]);
+            }
+        }
+        for j in 0..2 {
+            for i in 0..2 {
+                let v00 = base_v + j * 3 + i;
+                let v10 = v00 + 1;
+                let v01 = v00 + 3;
+                let v11 = v01 + 1;
+                faces.push([v00, v10, v11]);
+                faces.push([v00, v11, v01]);
+                face_groups.push(gid);
+                face_groups.push(gid);
+                gid += 1;
+            }
+        }
+    }
+
+    let mesh = MeshInput {
+        positions,
+        faces,
+        forced_seams: Vec::new(),
+        face_groups,
+    };
+    let no_stack = UnwrapConfig {
+        stack_repeats: false,
+        ..UnwrapConfig::default()
+    };
+    let stacked = UnwrapConfig {
+        stack_repeats: true,
+        ..UnwrapConfig::default()
+    };
+
+    let (out_normal, _) = unwrap_and_pack(&mesh, &no_stack).unwrap();
+    let (out_stacked, s_stacked) = unwrap_and_pack(&mesh, &stacked).unwrap();
+    assert_eq!(s_stacked.chart_count, 4);
+
+    let patch_uv_area = |uv_out: &foil_core::UvOutput, copy_idx: usize| -> f64 {
+        let mut sum = 0.0f64;
+        for tri in &uv_out.face_uvs[copy_idx * 8..(copy_idx + 1) * 8] {
+            sum += signed_area_2d(uv_out.uvs[tri[0]], uv_out.uvs[tri[1]], uv_out.uvs[tri[2]]).abs();
+        }
+        sum
+    };
+    let patch_area_normal = patch_uv_area(&out_normal, 0);
+    let patch_area_stacked = patch_uv_area(&out_stacked, 0);
+    assert!(
+        patch_area_stacked > patch_area_normal * 3.0,
+        "stacking 4 identical islands should boost per-island UV area ~4x (normal={patch_area_normal:.4}, stacked={patch_area_stacked:.4})"
+    );
+    // All 4 copies should share the exact same UV bounding box centroid when stacked.
+    let patch_bbox = |uv_out: &foil_core::UvOutput, copy_idx: usize| -> ([f64; 2], [f64; 2]) {
+        let mut lo = [f64::INFINITY; 2];
+        let mut hi = [f64::NEG_INFINITY; 2];
+        for tri in &uv_out.face_uvs[copy_idx * 8..(copy_idx + 1) * 8] {
+            for &vi in tri {
+                lo[0] = lo[0].min(uv_out.uvs[vi][0]);
+                lo[1] = lo[1].min(uv_out.uvs[vi][1]);
+                hi[0] = hi[0].max(uv_out.uvs[vi][0]);
+                hi[1] = hi[1].max(uv_out.uvs[vi][1]);
+            }
+        }
+        (lo, hi)
+    };
+    let (ref_lo, ref_hi) = patch_bbox(&out_stacked, 0);
+    for copy_idx in 1..4usize {
+        let (lo, hi) = patch_bbox(&out_stacked, copy_idx);
+        assert!(
+            (lo[0] - ref_lo[0]).abs() < 0.02
+                && (lo[1] - ref_lo[1]).abs() < 0.02
+                && (hi[0] - ref_hi[0]).abs() < 0.02
+                && (hi[1] - ref_hi[1]).abs() < 0.02,
+            "copy {copy_idx} bbox ({lo:?}..{hi:?}) should stack onto leader bbox ({ref_lo:?}..{ref_hi:?})"
+        );
+    }
+    assert_uvs_finite_and_in_unit_square(&out_stacked.uvs);
+}
+
+#[test]
+fn preview_seams_and_pack_existing_succeed() {
+    let cube = cube_mesh();
+    let seams = foil_core::preview_seams(&cube, &UnwrapConfig::default()).expect("preview_seams ok");
+    assert!(seams.len() >= 5, "cube should predict at least 5 seam edges");
+
+    let (unwrapped, _) = unwrap_and_pack(&cube, &UnwrapConfig::default()).unwrap();
+    let existing_tri_uvs: Vec<[[f64; 2]; 3]> = unwrapped
+        .face_uvs
+        .iter()
+        .map(|&[a, b, c]| [unwrapped.uvs[a], unwrapped.uvs[b], unwrapped.uvs[c]])
+        .collect();
+    let repack_cfg = UnwrapConfig {
+        udim_tiles: 2,
+        resolution: 2048,
+        ..UnwrapConfig::default()
+    };
+    let (repacked, stats) =
+        foil_core::pack_existing_uvs(&cube, &existing_tri_uvs, &repack_cfg).expect("repack ok");
+    assert_eq!(repacked.face_uvs.len(), cube.faces.len());
+    assert!(stats.max_stretch >= 1.0 && stats.max_stretch.is_finite());
+    assert!(repacked.uvs.iter().all(|uv| uv[0] >= 0.0 && uv[0] <= 2.0 && uv[1] >= 0.0 && uv[1] <= 1.0));
+}
+
+#[test]
+fn organic_mode_t_tube_cuts_symmetric_quad_loops() {
+    use std::collections::{HashMap, HashSet};
+
+    // Build a watertight, pure-quad, X-symmetric T-branch organic surface mesh:
+    // trunk ix in -1..=0, iy in -1..=0, iz in 0..9; arms ix in -6..=5, iy in -1..=0, iz in 5..7.
+    let mut occ: HashSet<[i32; 3]> = HashSet::new();
+    for ix in -1..=0 {
+        for iy in -1..=0 {
+            for iz in 0..9 {
+                occ.insert([ix, iy, iz]);
+            }
+        }
+    }
+    for ix in -6..=5 {
+        for iy in -1..=0 {
+            for iz in 5..7 {
+                occ.insert([ix, iy, iz]);
+            }
+        }
+    }
+
+    let mut vert_map: HashMap<[i32; 3], usize> = HashMap::new();
+    let mut positions: Vec<[f64; 3]> = Vec::new();
+    let mut get_v = |c: [i32; 3]| -> usize {
+        if let Some(&id) = vert_map.get(&c) {
+            id
+        } else {
+            let id = positions.len();
+            vert_map.insert(c, id);
+            positions.push([c[0] as f64, c[1] as f64, c[2] as f64]);
+            id
+        }
+    };
+
+    // Outward quad definitions per cube face normal.
+    let dirs: [([i32; 3], [[i32; 3]; 4]); 6] = [
+        ([1, 0, 0], [[1, 0, 0], [1, 1, 0], [1, 1, 1], [1, 0, 1]]),
+        ([-1, 0, 0], [[0, 0, 0], [0, 0, 1], [0, 1, 1], [0, 1, 0]]),
+        ([0, 1, 0], [[0, 1, 0], [0, 1, 1], [1, 1, 1], [1, 1, 0]]),
+        ([0, -1, 0], [[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]]),
+        ([0, 0, 1], [[0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]]),
+        ([0, 0, -1], [[0, 0, 0], [0, 1, 0], [1, 1, 0], [1, 0, 0]]),
+    ];
+
+    let mut quads: Vec<[usize; 4]> = Vec::new();
+    let mut adj: Vec<HashSet<usize>> = Vec::new();
+    for &[ix, iy, iz] in &occ {
+        for &(dn, ref corners) in &dirs {
+            if !occ.contains(&[ix + dn[0], iy + dn[1], iz + dn[2]]) {
+                let q = [
+                    get_v([ix + corners[0][0], iy + corners[0][1], iz + corners[0][2]]),
+                    get_v([ix + corners[1][0], iy + corners[1][1], iz + corners[1][2]]),
+                    get_v([ix + corners[2][0], iy + corners[2][1], iz + corners[2][2]]),
+                    get_v([ix + corners[3][0], iy + corners[3][1], iz + corners[3][2]]),
+                ];
+                let max_v = q.iter().copied().max().unwrap_or(0);
+                while adj.len() <= max_v {
+                    adj.push(HashSet::new());
+                }
+                for k in 0..4 {
+                    let a = q[k];
+                    let b = q[(k + 1) % 4];
+                    adj[a].insert(b);
+                    adj[b].insert(a);
+                }
+                quads.push(q);
+            }
+        }
+    }
+
+    // Laplacian smooth twice so geometry has rounded organic curvature without hard 90° box creases.
+    for _ in 0..2 {
+        let prev = positions.clone();
+        for v in 0..positions.len() {
+            if !adj[v].is_empty() {
+                let mut acc = [0.0; 3];
+                for &u in &adj[v] {
+                    acc[0] += prev[u][0];
+                    acc[1] += prev[u][1];
+                    acc[2] += prev[u][2];
+                }
+                let n = adj[v].len() as f64;
+                positions[v] = [
+                    0.5 * prev[v][0] + 0.5 * acc[0] / n,
+                    0.5 * prev[v][1] + 0.5 * acc[1] / n,
+                    0.5 * prev[v][2] + 0.5 * acc[2] / n,
+                ];
+            }
+        }
+    }
+
+    let mut faces = Vec::with_capacity(quads.len() * 2);
+    let mut face_groups = Vec::with_capacity(quads.len() * 2);
+    for (gid, &q) in quads.iter().enumerate() {
+        faces.push([q[0], q[1], q[2]]);
+        faces.push([q[0], q[2], q[3]]);
+        face_groups.push(gid as u32);
+        face_groups.push(gid as u32);
+    }
+
+    let mesh = MeshInput {
+        positions: positions.clone(),
+        faces,
+        forced_seams: Vec::new(),
+        face_groups,
+    };
+    let config = UnwrapConfig {
+        organic_mode: true,
+        symmetry_x: true,
+        straighten_strips: false,
+        min_island_faces: 6,
+        seam_bias: 2,
+        ..UnwrapConfig::default()
+    };
+
+    let (out, stats) = unwrap_and_pack(&mesh, &config).expect("organic unwrap succeeds");
+    assert_uvs_finite_and_in_unit_square(&out.uvs);
+    assert!(stats.chart_count >= 2 && stats.chart_count <= 20, "unexpected chart_count={}", stats.chart_count);
+
+    // Check valence-4 quad-loop alignment of produced seams.
+    let mut quad_edge_faces: HashMap<(usize, usize), Vec<(usize, [f64; 2], [f64; 2])>> = HashMap::new();
+    for (ti, fp) in out.face_positions.iter().enumerate() {
+        let fu = out.face_uvs[ti];
+        for c in 0..3 {
+            let va = fp[c];
+            let vb = fp[(c + 1) % 3];
+            let ua = out.uvs[fu[c]];
+            let ub = out.uvs[fu[(c + 1) % 3]];
+            let k = if va <= vb { (va, vb) } else { (vb, va) };
+            let (qa, qb) = if va <= vb { (ua, ub) } else { (ub, ua) };
+            quad_edge_faces.entry(k).or_default().push((ti / 2, qa, qb));
+        }
+    }
+
+    let mut seam_edges: HashSet<(usize, usize)> = HashSet::new();
+    let mut vert_seams: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+    let mut vert_quads: HashMap<usize, HashSet<usize>> = HashMap::new();
+    for (qi, q) in quads.iter().enumerate() {
+        for &v in q {
+            vert_quads.entry(v).or_default().insert(qi);
+        }
+    }
+    for (ekey, inc) in &quad_edge_faces {
+        if inc.len() == 2 && inc[0].0 != inc[1].0 {
+            let d2a = (inc[0].1[0] - inc[1].1[0]).powi(2) + (inc[0].1[1] - inc[1].1[1]).powi(2);
+            let d2b = (inc[0].2[0] - inc[1].2[0]).powi(2) + (inc[0].2[1] - inc[1].2[1]).powi(2);
+            if d2a > 1e-8 || d2b > 1e-8 {
+                seam_edges.insert(*ekey);
+                vert_seams.entry(ekey.0).or_default().push(*ekey);
+                vert_seams.entry(ekey.1).or_default().push(*ekey);
+            }
+        }
+    }
+
+    let mut v4_total = 0usize;
+    let mut v4_straight = 0usize;
+    for (v, es) in &vert_seams {
+        if adj[*v].len() == 4 && vert_quads[v].len() == 4 && es.len() == 2 {
+            v4_total += 1;
+            let q0 = &quad_edge_faces[&es[0]];
+            let q1 = &quad_edge_faces[&es[1]];
+            if q0.iter().all(|a| q1.iter().all(|b| a.0 != b.0)) {
+                v4_straight += 1;
+            }
+        }
+    }
+    let align_pct = if v4_total > 0 {
+        100.0 * v4_straight as f64 / v4_total as f64
+    } else {
+        100.0
+    };
+    assert!(
+        align_pct >= 88.0,
+        "expected >= 88% valence-4 quad-loop alignment in organic_mode, got {align_pct:.1}% ({v4_straight}/{v4_total})"
+    );
+}
+
+#[test]
+fn triangulated_curved_strip_rectifies_in_hard_surface_mode() {
+    let cols = 16usize;
+    let rows = 2usize;
+    let mut positions = Vec::new();
+    let radius = 1.0f64;
+    let arc_angle = 1.15 * std::f64::consts::PI;
+    for row_j in 0..=rows {
+        let z = (row_j as f64) * 0.25;
+        for col_i in 0..=cols {
+            let theta = arc_angle * (col_i as f64) / (cols as f64);
+            let r = radius + 0.06 * (row_j as f64);
+            positions.push([r * theta.cos(), r * theta.sin(), z]);
+        }
+    }
+    let stride = cols + 1;
+    let mut faces = Vec::new();
+    let mut face_groups = Vec::new();
+    let mut gid = 0u32;
+    for row_j in 0..rows {
+        for col_i in 0..cols {
+            let v00 = row_j * stride + col_i;
+            let v10 = v00 + 1;
+            let v11 = (row_j + 1) * stride + col_i + 1;
+            let v01 = (row_j + 1) * stride + col_i;
+            faces.push([v00, v10, v11]);
+            face_groups.push(gid);
+            gid += 1;
+            faces.push([v00, v11, v01]);
+            face_groups.push(gid);
+            gid += 1;
+        }
+    }
+
+    let mesh = MeshInput {
+        positions,
+        faces,
+        forced_seams: Vec::new(),
+        face_groups,
+    };
+
+    let measure_aa_fraction = |out: &foil_core::UvOutput| -> f64 {
+        let mut edge_counts: std::collections::HashMap<(usize, usize), usize> =
+            std::collections::HashMap::new();
+        let mut edge_uvs: std::collections::HashMap<(usize, usize), ([f64; 2], [f64; 2])> =
+            std::collections::HashMap::new();
+        for (fi, tri) in out.face_positions.iter().enumerate() {
+            let tri_uv = out.face_uvs[fi];
+            for c in 0..3 {
+                let va = tri[c];
+                let vb = tri[(c + 1) % 3];
+                let key = if va < vb { (va, vb) } else { (vb, va) };
+                *edge_counts.entry(key).or_default() += 1;
+                edge_uvs
+                    .entry(key)
+                    .or_insert((out.uvs[tri_uv[c]], out.uvs[tri_uv[(c + 1) % 3]]));
+            }
+        }
+        let mut bnd_len = 0.0f64;
+        let mut aa_len = 0.0f64;
+        let tan_3 = 3.0f64.to_radians().tan();
+        for (key, cnt) in edge_counts {
+            if cnt != 1 {
+                continue;
+            }
+            let (u0, u1) = edge_uvs[&key];
+            let du = (u1[0] - u0[0]).abs();
+            let dv = (u1[1] - u0[1]).abs();
+            let elen = (du * du + dv * dv).sqrt();
+            if elen > 1e-8 {
+                bnd_len += elen;
+                if du <= tan_3 * dv || dv <= tan_3 * du {
+                    aa_len += elen;
+                }
+            }
+        }
+        if bnd_len > 1e-12 {
+            aa_len / bnd_len
+        } else {
+            0.0
+        }
+    };
+
+    let hs_cfg = UnwrapConfig {
+        use_quad_loops: true,
+        straighten_strips: true,
+        axis_align_rects: true,
+        ..UnwrapConfig::default()
+    };
+    let (hs_out, hs_stats) = unwrap_and_pack(&mesh, &hs_cfg).expect("hard-surface strip unwraps");
+    assert_uvs_finite_and_in_unit_square(&hs_out.uvs);
+    assert_eq!(hs_stats.chart_count, 1);
+    assert_eq!(hs_stats.rectified_chart_count, 1);
+    let hs_aa = measure_aa_fraction(&hs_out);
+    assert!(
+        hs_aa >= 0.90,
+        "expected triangulated curved strip to rectify axis-aligned in hard-surface mode, got {:.3}",
+        hs_aa
+    );
+
+    let classic_cfg = UnwrapConfig {
+        use_quad_loops: false,
+        straighten_strips: true,
+        axis_align_rects: true,
+        ..UnwrapConfig::default()
+    };
+    let (cl_out, cl_stats) = unwrap_and_pack(&mesh, &classic_cfg).expect("classic strip unwraps");
+    assert_uvs_finite_and_in_unit_square(&cl_out.uvs);
+    assert_eq!(cl_stats.chart_count, 1);
+    assert_eq!(cl_stats.rectified_chart_count, 0);
+    let cl_aa = measure_aa_fraction(&cl_out);
+    assert!(
+        cl_aa < 0.70,
+        "expected classic mode to leave triangulated curved strip unrectified, got {:.3}",
+        cl_aa
+    );
+}
+
+#[test]
+fn oversized_thin_curved_ribbon_splits_for_higher_pack_coverage() {
+    let cols = 64usize;
+    let rows = 1usize;
+    let mut positions = Vec::new();
+    let radius = 1.0f64;
+    let arc_angle = 1.45 * std::f64::consts::PI;
+    for row_j in 0..=rows {
+        let z = (row_j as f64) * 0.10;
+        for col_i in 0..=cols {
+            let theta = arc_angle * (col_i as f64) / (cols as f64);
+            let r = radius + 0.04 * (row_j as f64);
+            positions.push([r * theta.cos(), r * theta.sin(), z]);
+        }
+    }
+    let stride = cols + 1;
+    let mut faces = Vec::new();
+    let mut face_groups = Vec::new();
+    let mut gid = 0u32;
+    for row_j in 0..rows {
+        for col_i in 0..cols {
+            let v00 = row_j * stride + col_i;
+            let v10 = v00 + 1;
+            let v11 = (row_j + 1) * stride + col_i + 1;
+            let v01 = (row_j + 1) * stride + col_i;
+            faces.push([v00, v10, v11]);
+            face_groups.push(gid);
+            gid += 1;
+            faces.push([v00, v11, v01]);
+            face_groups.push(gid);
+            gid += 1;
+        }
+    }
+    let mesh = MeshInput {
+        positions,
+        faces,
+        forced_seams: Vec::new(),
+        face_groups,
+    };
+
+    let hs_cfg = UnwrapConfig {
+        use_quad_loops: true,
+        straighten_strips: true,
+        axis_align_rects: true,
+        ..UnwrapConfig::default()
+    };
+    let (hs_out, hs_stats) = unwrap_and_pack(&mesh, &hs_cfg).expect("hs ribbon unwraps");
+    assert_uvs_finite_and_in_unit_square(&hs_out.uvs);
+    assert!(
+        hs_stats.chart_count >= 2 && hs_stats.chart_count <= 4,
+        "expected oversized ribbon to split into 2..4 charts, got {}",
+        hs_stats.chart_count
+    );
+    assert_eq!(hs_stats.rectified_chart_count, hs_stats.chart_count);
+
+    let classic_cfg = UnwrapConfig {
+        use_quad_loops: false,
+        straighten_strips: true,
+        axis_align_rects: true,
+        ..UnwrapConfig::default()
+    };
+    let (cl_out, cl_stats) = unwrap_and_pack(&mesh, &classic_cfg).expect("classic ribbon unwraps");
+    assert_uvs_finite_and_in_unit_square(&cl_out.uvs);
+    assert_eq!(cl_stats.chart_count, 1);
+    assert!(
+        hs_stats.pack_scale > cl_stats.pack_scale * 1.4,
+        "expected splitting oversized ribbon to raise pack_scale materially: hs={:.3} vs classic={:.3}",
+        hs_stats.pack_scale,
+        cl_stats.pack_scale
+    );
+}

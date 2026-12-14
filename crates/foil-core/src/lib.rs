@@ -3,8 +3,10 @@
 mod fast_hash;
 pub mod bvh;
 pub mod mesh;
+pub mod organic;
 pub mod pack;
 pub mod parameterize;
+pub mod quad_loops;
 pub mod segment;
 pub mod visibility;
 
@@ -45,10 +47,168 @@ pub struct UnwrapConfig {
     /// repeated vertex as a border.
     #[serde(default = "default_weld_positions")]
     pub weld_positions: bool,
+    /// Dihedral angle (degrees) above which interior edges are hard-cut before disk cutting.
+    #[serde(default = "default_hard_crease_deg")]
+    pub hard_crease_deg: f64,
+    /// Range sigma (degrees) for manifold-interior bilateral normal smoothing.
+    #[serde(default = "default_normal_smooth_sigma_deg")]
+    pub normal_smooth_sigma_deg: f64,
+    /// Maximum neighbor normal angle (degrees) blended during bilateral normal smoothing.
+    #[serde(default = "default_normal_smooth_max_deg")]
+    pub normal_smooth_max_deg: f64,
+    /// Minimum fraction of hard-crease edges to classify a component as CAD-like for normal-cone splitting.
+    #[serde(default = "default_cad_sharp_ratio")]
+    pub cad_sharp_ratio: f64,
+    /// Normal cone angle limit (degrees) when splitting CAD-like components.
+    #[serde(default = "default_cad_normal_cone_deg")]
+    pub cad_normal_cone_deg: f64,
+    /// Area-weighted mean Symmetric Dirichlet threshold above which large charts (>=24 tris) split.
+    #[serde(default = "default_sd_mean_limit")]
+    pub sd_mean_limit: f64,
+    /// Maximum SLIM local-global iterations per chart.
+    #[serde(default = "default_slim_iters")]
+    pub slim_iters: usize,
+    /// Straighten pure-quad or quad-dominant grids and strips into axis-aligned UV islands.
+    #[serde(default = "default_straighten_strips")]
+    pub straighten_strips: bool,
+    /// Restrict rectified and rectangular islands to 0/90/180/270-degree packing rotations.
+    #[serde(default = "default_axis_align_rects")]
+    pub axis_align_rects: bool,
+    /// Maximum allowed Symmetric Dirichlet mean stretch when accepting straightened strips.
+    #[serde(default = "default_straighten_tolerance")]
+    pub straighten_tolerance: f64,
+    /// Bias seams toward local X=0 mirror plane and average mirrored edge costs.
+    #[serde(default)]
+    pub symmetry_x: bool,
+    /// Number of UDIM tiles to pack across (1 = single [0, 1]^2 atlas).
+    #[serde(default = "default_udim_tiles")]
+    pub udim_tiles: usize,
+    /// Hard minimum polygon count for manifold-adjacent islands after seam straightening (0 disables).
+    #[serde(default = "default_min_island_faces")]
+    pub min_island_faces: usize,
+    /// Approximate target island count per connected manifold component (0 = auto).
+    #[serde(default)]
+    pub target_islands: usize,
+    /// Aggressiveness (0.0..=1.0) of low-stretch adjacent island merging.
+    #[serde(default = "default_join_islands")]
+    pub join_islands: f64,
+    /// Seam/stretch bias: 0 = Less Stretch, 1 = Balanced, 2 = Fewer Seams.
+    #[serde(default = "default_seam_bias")]
+    pub seam_bias: u8,
+    /// Rotate islands before packing so world +Z (or +Y fallback) aligns with +V.
+    #[serde(default)]
+    pub orient_uvs: bool,
+    /// Detect geometrically congruent islands and stack them onto shared UV coordinates.
+    #[serde(default)]
+    pub stack_repeats: bool,
+    /// Use loop-first anatomical joint segmentation and quad-loop seam snapping for organic characters.
+    #[serde(default)]
+    pub organic_mode: bool,
+    /// Use quad edge-loop routing and coaxial tube merging in Hard-Surface mode (false = Classic Legacy).
+    #[serde(default = "default_use_quad_loops")]
+    pub use_quad_loops: bool,
+    /// Two-ring normal change (degrees) threshold for bevel-aware cap separation.
+    #[serde(default = "default_bevel_cap_deg")]
+    pub bevel_cap_deg: f64,
+    /// Weight (`0.0..=2.0`) controlling how strongly seams hide in occluded areas.
+    #[serde(default = "default_visibility_weight")]
+    pub visibility_weight: f64,
+    /// Penalty (`0.0..=10.0`) keeping seam routing locked onto valence-4 quad loops.
+    #[serde(default = "default_quad_loop_turn_penalty")]
+    pub quad_loop_turn_penalty: f64,
+    /// Merge adjacent coaxial cylindrical sleeve charts when within stretch bounds.
+    #[serde(default = "default_coaxial_tube_merge")]
+    pub coaxial_tube_merge: bool,
+    /// Maximum Symmetric Dirichlet mean stretch ceiling when merging charts or tubes.
+    #[serde(default = "default_max_merge_stretch")]
+    pub max_merge_stretch: f64,
+    /// Force iterative best-split until at least `target_islands` charts exist (used by Pick Mode Split Selected).
+    #[serde(default)]
+    pub force_split_to_target: bool,
+}
+
+fn default_use_quad_loops() -> bool {
+    true
+}
+
+fn default_bevel_cap_deg() -> f64 {
+    60.0
+}
+
+fn default_visibility_weight() -> f64 {
+    1.0
+}
+
+fn default_quad_loop_turn_penalty() -> f64 {
+    4.5
+}
+
+fn default_coaxial_tube_merge() -> bool {
+    true
+}
+
+fn default_max_merge_stretch() -> f64 {
+    3.8
 }
 
 fn default_weld_positions() -> bool {
     true
+}
+
+fn default_hard_crease_deg() -> f64 {
+    45.0
+}
+
+fn default_normal_smooth_sigma_deg() -> f64 {
+    18.0
+}
+
+fn default_normal_smooth_max_deg() -> f64 {
+    35.0
+}
+
+fn default_cad_sharp_ratio() -> f64 {
+    0.25
+}
+
+fn default_cad_normal_cone_deg() -> f64 {
+    92.0
+}
+
+fn default_sd_mean_limit() -> f64 {
+    3.8
+}
+
+fn default_slim_iters() -> usize {
+    24
+}
+
+fn default_straighten_strips() -> bool {
+    true
+}
+
+fn default_axis_align_rects() -> bool {
+    true
+}
+
+fn default_straighten_tolerance() -> f64 {
+    3.5
+}
+
+fn default_udim_tiles() -> usize {
+    1
+}
+
+fn default_min_island_faces() -> usize {
+    6
+}
+
+fn default_join_islands() -> f64 {
+    0.30
+}
+
+fn default_seam_bias() -> u8 {
+    1
 }
 
 impl Default for UnwrapConfig {
@@ -56,11 +216,37 @@ impl Default for UnwrapConfig {
         Self {
             margin_px: 4,
             resolution: 1024,
-            sd_limit: 4.2,
+            sd_limit: 5.5,
             rays_per_edge: 24,
             max_split_depth: 4,
             fast_mode: false,
             weld_positions: true,
+            hard_crease_deg: default_hard_crease_deg(),
+            normal_smooth_sigma_deg: default_normal_smooth_sigma_deg(),
+            normal_smooth_max_deg: default_normal_smooth_max_deg(),
+            cad_sharp_ratio: default_cad_sharp_ratio(),
+            cad_normal_cone_deg: default_cad_normal_cone_deg(),
+            sd_mean_limit: default_sd_mean_limit(),
+            slim_iters: default_slim_iters(),
+            straighten_strips: default_straighten_strips(),
+            axis_align_rects: default_axis_align_rects(),
+            straighten_tolerance: default_straighten_tolerance(),
+            symmetry_x: false,
+            udim_tiles: default_udim_tiles(),
+            min_island_faces: default_min_island_faces(),
+            target_islands: 0,
+            join_islands: default_join_islands(),
+            seam_bias: default_seam_bias(),
+            orient_uvs: false,
+            stack_repeats: false,
+            organic_mode: false,
+            use_quad_loops: default_use_quad_loops(),
+            bevel_cap_deg: default_bevel_cap_deg(),
+            visibility_weight: default_visibility_weight(),
+            quad_loop_turn_penalty: default_quad_loop_turn_penalty(),
+            coaxial_tube_merge: default_coaxial_tube_merge(),
+            max_merge_stretch: default_max_merge_stretch(),
+            force_split_to_target: false,
         }
     }
 }
@@ -72,6 +258,40 @@ pub struct UnwrapStats {
     pub runtime_ms: f64,
     pub edge_count: usize,
     pub split_count: usize,
+    #[serde(default)]
+    pub manifold_component_count: usize,
+    #[serde(default)]
+    pub segment_chart_count: usize,
+    #[serde(default)]
+    pub pre_merge_chart_count: usize,
+    #[serde(default)]
+    pub absorbed_chart_count: usize,
+    #[serde(default)]
+    pub seg_mean_turn_deg: f64,
+    #[serde(default)]
+    pub seg_sharp_turn_pct: f64,
+    #[serde(default)]
+    pub post_slim_mean_turn_deg: f64,
+    #[serde(default)]
+    pub post_slim_sharp_turn_pct: f64,
+    #[serde(default)]
+    pub final_mean_turn_deg: f64,
+    #[serde(default)]
+    pub final_sharp_turn_pct: f64,
+    #[serde(default)]
+    pub chains_straightened: usize,
+    #[serde(default)]
+    pub rectified_chart_count: usize,
+    #[serde(default)]
+    pub bevel_caps_split: usize,
+    #[serde(default)]
+    pub cup_slits_cut: usize,
+    #[serde(default = "default_udim_tiles")]
+    pub udim_tiles_used: usize,
+    #[serde(default)]
+    pub pct_over_1_5x: f64,
+    #[serde(default)]
+    pub max_stretch: f64,
     #[serde(default)]
     pub prep_ms: f64,
     #[serde(default)]
@@ -255,6 +475,32 @@ fn weld_coincident_positions(input: &MeshInput) -> MeshInput {
     }
 }
 
+fn count_manifold_components(prepared: &mesh::PreparedMesh) -> usize {
+    let face_count = prepared.faces.len();
+    let mut visited = vec![false; face_count];
+    let mut comps = 0usize;
+    let mut queue = std::collections::VecDeque::new();
+    for seed in 0..face_count {
+        if visited[seed] {
+            continue;
+        }
+        comps += 1;
+        visited[seed] = true;
+        queue.push_back(seed);
+        while let Some(fid) = queue.pop_front() {
+            for corner in 0..3 {
+                if let Some(nbr) = prepared.face_neighbors[fid][corner] {
+                    if !visited[nbr] {
+                        visited[nbr] = true;
+                        queue.push_back(nbr);
+                    }
+                }
+            }
+        }
+    }
+    comps
+}
+
 pub fn unwrap_and_pack(
     input: &MeshInput,
     config: &UnwrapConfig,
@@ -272,6 +518,7 @@ pub fn unwrap_and_pack(
         normalize_to_unit_size(input)
     };
     let prepared = mesh::PreparedMesh::from_input(&pipeline_input);
+    let manifold_component_count = count_manifold_components(&prepared);
     let prep_ms = timer.elapsed_ms_and_reset();
 
     let effective_rays = if config.fast_mode {
@@ -280,18 +527,212 @@ pub fn unwrap_and_pack(
         config.rays_per_edge
     };
     let edge_visibilities = visibility::compute_edge_visibility(&prepared, effective_rays);
-    let cut_costs = visibility::compute_cut_costs(&prepared, &edge_visibilities);
+    let mut cut_costs =
+        visibility::compute_cut_costs_weighted(&prepared, &edge_visibilities, config.visibility_weight);
+    if config.symmetry_x {
+        visibility::apply_x_symmetry_seam_bias(&prepared, &mut cut_costs);
+    }
     let visibility_ms = timer.elapsed_ms_and_reset();
 
-    let initial_charts = segment::build_disk_charts(&prepared, &cut_costs);
+    let (initial_charts, bevel_caps_split) = if config.organic_mode {
+        organic::build_organic_disk_charts(&prepared, &edge_visibilities, &cut_costs, config)
+    } else if config.use_quad_loops {
+        let quad_graph =
+            quad_loops::QuadLoopGraph::build_with_turn_penalty(&prepared, config.quad_loop_turn_penalty);
+        let sym = quad_loops::XSymmetryMap::build(&prepared, config.symmetry_x);
+        if sym.active {
+            sym.symmetrize_scalar_edges(&mut cut_costs);
+        }
+        segment::build_disk_charts_with_quad_loops(
+            &prepared,
+            &cut_costs,
+            config,
+            Some((&quad_graph, &sym)),
+        )
+    } else {
+        segment::build_disk_charts_with_stats(&prepared, &cut_costs, config)
+    };
+    let segment_chart_count = initial_charts.len();
+    let mut seg_face_chart = vec![usize::MAX; prepared.faces.len()];
+    for (cid, disk) in initial_charts.iter().enumerate() {
+        for &fid in &disk.global_faces {
+            seg_face_chart[fid] = cid;
+        }
+    }
+    let (_, seg_mean_turn_deg, seg_sharp_turn_pct) =
+        segment::measure_seam_jaggedness(&prepared, &seg_face_chart);
     let segment_ms = timer.elapsed_ms_and_reset();
 
-    let (parameterized_charts, split_count) =
-        parameterize::parameterize_charts(&prepared, initial_charts, &cut_costs, config);
+    let param_out = parameterize::parameterize_charts(
+        &prepared,
+        initial_charts,
+        &edge_visibilities,
+        &cut_costs,
+        config,
+    );
+    let parameterized_charts = param_out.charts;
     let parameterize_ms = timer.elapsed_ms_and_reset();
 
     let chart_count = parameterized_charts.len();
-    let (mut uv_output, pack_scale) = pack::pack_charts(&prepared, parameterized_charts, config);
+    let (mut uv_output, pack_scale, udim_tiles_used) =
+        pack::pack_charts(&prepared, parameterized_charts, config);
+    uv_output.positions.clone_from(&input.positions);
+    uv_output.face_positions.clone_from(&input.faces);
+    let pack_ms = timer.elapsed_ms_and_reset();
+    let runtime_ms = prep_ms + visibility_ms + segment_ms + parameterize_ms + pack_ms;
+
+    Ok((
+        uv_output,
+        UnwrapStats {
+            chart_count,
+            pack_scale,
+            runtime_ms,
+            edge_count: prepared.edges.len(),
+            split_count: param_out.split_count,
+            manifold_component_count,
+            segment_chart_count,
+            pre_merge_chart_count: param_out.pre_merge_chart_count,
+            absorbed_chart_count: param_out.absorbed_chart_count,
+            seg_mean_turn_deg,
+            seg_sharp_turn_pct,
+            post_slim_mean_turn_deg: param_out.post_slim_mean_turn_deg,
+            post_slim_sharp_turn_pct: param_out.post_slim_sharp_turn_pct,
+            final_mean_turn_deg: param_out.final_mean_turn_deg,
+            final_sharp_turn_pct: param_out.final_sharp_turn_pct,
+            chains_straightened: param_out.chains_straightened,
+            rectified_chart_count: param_out.rectified_chart_count,
+            bevel_caps_split,
+            cup_slits_cut: param_out.cup_slits_cut,
+            udim_tiles_used,
+            pct_over_1_5x: param_out.pct_over_1_5x,
+            max_stretch: param_out.max_stretch,
+            prep_ms,
+            visibility_ms,
+            segment_ms,
+            parameterize_ms,
+            pack_ms,
+        },
+    ))
+}
+
+/// Runs seam segmentation without SLIM flattening or packing, returning unique original vertex
+/// pairs `[v0, v1]` along predicted seams and internal meridian cuts.
+pub fn preview_seams(input: &MeshInput, config: &UnwrapConfig) -> Result<Vec<[usize; 2]>, String> {
+    if input.positions.is_empty() || input.faces.is_empty() {
+        return Err("Input mesh has no vertices or faces".to_string());
+    }
+    validate_input(input)?;
+
+    let pipeline_input = if config.weld_positions {
+        normalize_to_unit_size(&weld_coincident_positions(input))
+    } else {
+        normalize_to_unit_size(input)
+    };
+    let prepared = mesh::PreparedMesh::from_input(&pipeline_input);
+    let effective_rays = if config.fast_mode {
+        config.rays_per_edge.min(12)
+    } else {
+        config.rays_per_edge
+    };
+    let edge_visibilities = visibility::compute_edge_visibility(&prepared, effective_rays);
+    let mut cut_costs =
+        visibility::compute_cut_costs_weighted(&prepared, &edge_visibilities, config.visibility_weight);
+    if config.symmetry_x {
+        visibility::apply_x_symmetry_seam_bias(&prepared, &mut cut_costs);
+    }
+
+    let (disks, _) = if config.organic_mode {
+        organic::build_organic_disk_charts(&prepared, &edge_visibilities, &cut_costs, config)
+    } else if config.use_quad_loops {
+        let quad_graph =
+            quad_loops::QuadLoopGraph::build_with_turn_penalty(&prepared, config.quad_loop_turn_penalty);
+        let sym = quad_loops::XSymmetryMap::build(&prepared, config.symmetry_x);
+        if sym.active {
+            sym.symmetrize_scalar_edges(&mut cut_costs);
+        }
+        segment::build_disk_charts_with_quad_loops(
+            &prepared,
+            &cut_costs,
+            config,
+            Some((&quad_graph, &sym)),
+        )
+    } else {
+        segment::build_disk_charts_with_stats(&prepared, &cut_costs, config)
+    };
+    let mut seam_pairs: std::collections::HashSet<[usize; 2]> = std::collections::HashSet::new();
+
+    for disk in &disks {
+        let mut local_counts: fast_hash::HashMap<(usize, usize), usize> =
+            fast_hash::HashMap::default();
+        let mut local_eids: fast_hash::HashMap<(usize, usize), usize> =
+            fast_hash::HashMap::default();
+        for (local_f, tri) in disk.local_faces.iter().enumerate() {
+            let global_f = disk.global_faces[local_f];
+            for corner in 0..3 {
+                let va = tri[corner];
+                let vb = tri[(corner + 1) % 3];
+                let key = if va <= vb { (va, vb) } else { (vb, va) };
+                *local_counts.entry(key).or_default() += 1;
+                local_eids.insert(key, prepared.face_edge_indices[global_f][corner]);
+            }
+        }
+        for (key, count) in local_counts {
+            if count == 1 {
+                let eid = local_eids[&key];
+                let edge = &prepared.edges[eid];
+                if !edge.is_locked_interior && !edge.is_boundary {
+                    let orig_a = prepared.manifold_to_original.get(edge.vertex_a).copied().unwrap_or(edge.vertex_a);
+                    let orig_b = prepared.manifold_to_original.get(edge.vertex_b).copied().unwrap_or(edge.vertex_b);
+                    if orig_a != orig_b {
+                        let pair = if orig_a < orig_b { [orig_a, orig_b] } else { [orig_b, orig_a] };
+                        seam_pairs.insert(pair);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<[usize; 2]> = seam_pairs.into_iter().collect();
+    out.sort_unstable();
+    Ok(out)
+}
+
+/// Packs pre-existing per-triangle-corner UVs without re-cutting seams, equalizing texel
+/// density and respecting `axis_align_rects`, `orient_uvs`, `stack_repeats`, and UDIMs.
+pub fn pack_existing_uvs(
+    input: &MeshInput,
+    existing_face_uvs: &[[[f64; 2]; 3]],
+    config: &UnwrapConfig,
+) -> Result<(UvOutput, UnwrapStats), String> {
+    if input.positions.is_empty() || input.faces.is_empty() {
+        return Err("Input mesh has no vertices or faces".to_string());
+    }
+    validate_input(input)?;
+    if existing_face_uvs.len() != input.faces.len() {
+        return Err(format!(
+            "existing_face_uvs length ({}) must match face count ({})",
+            existing_face_uvs.len(),
+            input.faces.len()
+        ));
+    }
+
+    let mut timer = StageTimer::start();
+    let pipeline_input = if config.weld_positions {
+        normalize_to_unit_size(&weld_coincident_positions(input))
+    } else {
+        normalize_to_unit_size(input)
+    };
+    let prepared = mesh::PreparedMesh::from_input(&pipeline_input);
+    let manifold_component_count = count_manifold_components(&prepared);
+    let prep_ms = timer.elapsed_ms_and_reset();
+
+    let (charts, pct_over_1_5x, max_stretch) =
+        parameterize::charts_from_existing_uvs(&prepared, existing_face_uvs, config);
+    let parameterize_ms = timer.elapsed_ms_and_reset();
+
+    let chart_count = charts.len();
+    let (mut uv_output, pack_scale, udim_tiles_used) =
+        pack::pack_charts(&prepared, charts, config);
     uv_output.positions.clone_from(&input.positions);
     uv_output.face_positions.clone_from(&input.faces);
     let pack_ms = timer.elapsed_ms_and_reset();
@@ -301,12 +742,29 @@ pub fn unwrap_and_pack(
         UnwrapStats {
             chart_count,
             pack_scale,
-            runtime_ms: 0.0,
+            runtime_ms: prep_ms + parameterize_ms + pack_ms,
             edge_count: prepared.edges.len(),
-            split_count,
+            split_count: 0,
+            manifold_component_count,
+            segment_chart_count: chart_count,
+            pre_merge_chart_count: chart_count,
+            absorbed_chart_count: 0,
+            seg_mean_turn_deg: 0.0,
+            seg_sharp_turn_pct: 0.0,
+            post_slim_mean_turn_deg: 0.0,
+            post_slim_sharp_turn_pct: 0.0,
+            final_mean_turn_deg: 0.0,
+            final_sharp_turn_pct: 0.0,
+            chains_straightened: 0,
+            rectified_chart_count: 0,
+            bevel_caps_split: 0,
+            cup_slits_cut: 0,
+            udim_tiles_used,
+            pct_over_1_5x,
+            max_stretch,
             prep_ms,
-            visibility_ms,
-            segment_ms,
+            visibility_ms: 0.0,
+            segment_ms: 0.0,
             parameterize_ms,
             pack_ms,
         },

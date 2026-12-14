@@ -273,6 +273,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "foil-ffi"
+version = "0.1.0"
+dependencies = [
+ "foil-core",
+]
+
+[[package]]
 name = "foil-wasm"
 version = "0.1.0"
 dependencies = [
